@@ -3561,7 +3561,9 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline {
                 for window in conn.query_tree(root)?.reply()?.children {
-                    let name = conn
+                    // A window can close between QueryTree and GetProperty;
+                    // its BadWindow error means it is not the overlay.
+                    let Ok(name) = conn
                         .get_property(
                             false,
                             window,
@@ -3570,7 +3572,10 @@ mod tests {
                             0,
                             u32::MAX,
                         )?
-                        .reply()?;
+                        .reply()
+                    else {
+                        continue;
+                    };
                     if name.value == expected_name {
                         return Ok(window);
                     }
@@ -3856,7 +3861,9 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline {
                 for window in conn.query_tree(root)?.reply()?.children {
-                    let name = conn
+                    // A window can close between QueryTree and GetProperty;
+                    // its BadWindow error means it is not the overlay.
+                    let Ok(name) = conn
                         .get_property(
                             false,
                             window,
@@ -3865,7 +3872,10 @@ mod tests {
                             0,
                             u32::MAX,
                         )?
-                        .reply()?;
+                        .reply()
+                    else {
+                        continue;
+                    };
                     if name.value == expected_name {
                         return Ok(window);
                     }
