@@ -1374,6 +1374,53 @@ fn with_libei_fallback<T>(
     }
 }
 
+fn no_input_backend_message() -> String {
+    format!(
+        "no input backend for this compositor ({NO_VPTR_MARKER}): it exposes no \
+         zwlr_virtual_pointer_manager_v1 and this build was compiled without \
+         libei/portal support (#1982). Use the portal-enabled Linux build for input on \
+         KDE Plasma / GNOME, or a wlroots compositor (sway, labwc, hyprland)."
+    )
+}
+
+/// Refuse window-targeted pointer input before a foreground guard focuses
+/// anything, when no route here could deliver it. A held button (`held`)
+/// needs the wlroots virtual pointer in every build, since the libei route
+/// has no press that outlasts one call. One-shot input on a window the GNOME
+/// Shell helper would activate is refused when the compositor offers no
+/// virtual pointer and this build has no libei route either: a stock build on
+/// GNOME Shell 51 otherwise raised the target, failed, and gave focus back
+/// (two helper Activate calls for every refused click, seen in the GNOME
+/// sandbox). Other adapters already refuse before focusing anything (KWin)
+/// or have the virtual pointer (Sway). When the probe itself fails, the route
+/// reports its own error as before.
+pub fn ensure_pointer_route(pid: u32, window_id: u64, held: bool) -> anyhow::Result<()> {
+    if !held && (PORTAL_INPUT_ENABLED || is_inject_mode()) {
+        return Ok(());
+    }
+    if probe_managers().map_or(true, |managers| managers.virtual_pointer) {
+        return Ok(());
+    }
+    if held {
+        anyhow::bail!(
+            "foreground_unavailable: held buttons on native Wayland need the wlroots \
+             virtual pointer ({NO_VPTR_MARKER}): this compositor exposes no \
+             zwlr_virtual_pointer_manager_v1 (GNOME and KDE Plasma have none), and the \
+             libei route cannot keep a button down across calls. Nothing was pressed and \
+             no window was focused. mouse_button_down works on Sway; elsewhere use drag \
+             for a press, move and release in one call (on GNOME it needs the \
+             portal-enabled build)."
+        );
+    }
+    if shell_helper::trusted_window_for_id(pid, window_id).is_some() {
+        anyhow::bail!(
+            "foreground_unavailable: {} Nothing was focused.",
+            no_input_backend_message()
+        );
+    }
+    Ok(())
+}
+
 /// Live virtual-pointer session: connection + queue + the bound objects every
 /// pointer op (click, scroll, drag) needs. Returned by [`open_vptr_session`].
 pub struct VptrSession {
@@ -1579,13 +1626,7 @@ fn open_vptr_session_in(
             // and this build has no libei/portal fallback — so input has no
             // backend at all rather than silently no-op'ing. The marker still
             // lets the dispatch layer classify the failure uniformly. See #1982.
-            anyhow::anyhow!(
-                "no input backend for this compositor ({NO_VPTR_MARKER}): it \
-                 exposes no zwlr_virtual_pointer_manager_v1 and this build was \
-                 compiled without libei/portal support (#1982). Use the \
-                 portal-enabled Linux build for input on KDE Plasma / GNOME, or \
-                 a wlroots compositor (sway, labwc, hyprland)."
-            )
+            anyhow::anyhow!("{}", no_input_backend_message())
         }
     })?;
 

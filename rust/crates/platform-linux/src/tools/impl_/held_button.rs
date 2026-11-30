@@ -684,6 +684,7 @@ impl Tool for MouseButtonDownTool {
                 "foreground mouse_button_down",
                 foreground_budget(0),
                 move || {
+                    crate::wayland::ensure_pointer_route(pid, xid, true)?;
                     crate::wayland::with_target_foreground(pid, xid, || {
                         crate::wayland::persistent_vptr::press(&cid, output_x, output_y, button)
                     })

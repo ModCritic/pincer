@@ -536,6 +536,7 @@ impl Tool for ScrollTool {
             });
             // The exact-target foreground guard click uses.
             let result = tokio::task::spawn_blocking(move || {
+                crate::wayland::ensure_pointer_route(pid, xid, false)?;
                 crate::wayland::with_target_foreground(pid, xid, || {
                     crate::wayland::scroll_focused(
                         output_point,

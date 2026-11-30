@@ -410,7 +410,9 @@ driver selects a backend from compositor capabilities:
 - GNOME/Mutter uses the bundled WinRects Shell helper for target geometry and
   activation. Foreground raw input goes through the portal and libei only in
   a build with the `portal-input` feature; the default build lacks it, so
-  raw input there refuses or fails with "no input backend".
+  raw input there refuses or fails with "no input backend". A window-targeted
+  click, scroll or drag in the default build refuses before the helper
+  activates the window, so focus never moves.
 - KDE/KWin uses AT-SPI for discovery and actions. KWin target activation is
   always off: KWin offers no foreign-toplevel activation, and the optional
   KWin helper identifies windows but refuses every input call. So

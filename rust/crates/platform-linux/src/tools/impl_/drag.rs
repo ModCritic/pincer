@@ -433,6 +433,7 @@ impl Tool for DragTool {
                 ));
                 // The exact-target foreground guard click uses.
                 tokio::task::spawn_blocking(move || {
+                    crate::wayland::ensure_pointer_route(pid, xid, false)?;
                     crate::wayland::with_target_foreground(pid, xid, || {
                         crate::wayland::drag_focused(
                             (fxi, fyi),
