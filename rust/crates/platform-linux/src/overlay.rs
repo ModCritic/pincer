@@ -128,17 +128,24 @@ fn try_send_x11_message(
 }
 
 /// Whether the X11 overlay may draw in this process. Decided once, since the
-/// overlay thread's start depends on it.
+/// overlay thread's start depends on it. Unit tests decide on every call
+/// instead: `crate::test_env` sets `WAYLAND_DISPLAY` for the length of one
+/// test, and a cached answer would keep whatever the first caller on any test
+/// thread saw, for every later test in the process.
 fn x11_overlay_allowed() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
     let native_wayland = crate::wayland::is_wayland();
-    *ALLOWED.get_or_init(|| {
+    let decide = || {
         should_start_x11_overlay(
             std::env::var_os("WAYLAND_DISPLAY").is_some(),
             native_wayland,
             xwayland_wm_is_kwin,
         )
-    })
+    };
+    if cfg!(test) {
+        return decide();
+    }
+    *ALLOWED.get_or_init(decide)
 }
 
 /// Plain X11 always gets the overlay. Under Wayland it maps a full-root window
@@ -4230,8 +4237,20 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(OverlayMsg::Cmd(_))));
     }
 
+    /// Held by the tests that wait on the process-wide arrival map and the
+    /// tests that clear it: `release_all_arrivals` drops every registered
+    /// waiter, including one another test is still waiting on.
+    static ARRIVAL_MAP_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn arrival_map_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        ARRIVAL_MAP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn teardown_disconnects_before_releasing_registration() {
+        let _arrivals = arrival_map_test_lock();
         let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel(1);
         let mut cleanup = X11OverlayThreadCleanup {
             receiver: Some(cmd_rx),
@@ -4258,7 +4277,16 @@ mod tests {
     /// must not hold the awaiting tool call open; the wait is capped and the
     /// registration is dropped.
     #[tokio::test(start_paused = true)]
+    // Both locks are taken only by tests on other threads, never from this
+    // current-thread runtime, so holding them across the awaits cannot
+    // deadlock it.
+    #[allow(clippy::await_holding_lock)]
     async fn unreported_arrival_releases_the_waiter_after_the_cap() {
+        // X11 mode whatever the host session or another test's display
+        // override: native Wayland waits a shorter budget, and XWayland outside
+        // KWin gets no X11 overlay, so the glide would not wait at all.
+        let _display = crate::test_env::unreachable_x11_display();
+        let _arrivals = arrival_map_test_lock();
         init(CursorConfig::default());
         let key = "arrival-cap-regression".to_owned();
         {
