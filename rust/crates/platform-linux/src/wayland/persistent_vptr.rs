@@ -137,13 +137,20 @@ fn handle_press(
     // of scope; the vptr itself remains alive (Wayland objects survive their
     // original queue as long as the Connection is alive).
     let mut sess = open_vptr_session(None)?;
+    // The new virtual pointer can be the seat's only pointer (a seat with no
+    // mouse). The compositor then adds the pointer capability, and each client
+    // binds its wl_pointer only after that, so a press sent at once reaches no
+    // client: on headless Sway 1.12 the press was lost while the release
+    // arrived. Wait as click_vptr does, then press the way it does.
+    std::thread::sleep(std::time::Duration::from_millis(40));
     let (w, h) = (sess.output_w, sess.output_h);
     let (px, py) = sess.abs(x, y);
     let btn = evdev_pointer_button(button);
 
-    sess.vptr.motion_absolute(0, px, py, w, h);
-    sess.vptr.frame();
-    sess.vptr.button(0, btn, ButtonState::Pressed);
+    sess.point_at(px, py)?;
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    sess.vptr
+        .button(super::event_time_ms(), btn, ButtonState::Pressed);
     sess.vptr.frame();
     sess.queue.roundtrip(&mut sess.state)?;
 
@@ -194,7 +201,7 @@ fn handle_move(
     );
     entry
         .vptr
-        .motion_absolute(0, px, py, entry.out_w, entry.out_h);
+        .motion_absolute(super::event_time_ms(), px, py, entry.out_w, entry.out_h);
     entry.vptr.frame();
     roundtrip_on_persistent(cursor_id)?;
     Ok(())
@@ -210,7 +217,8 @@ fn handle_release(
         let entry = active
             .get_mut(cursor_id)
             .ok_or_else(|| anyhow::anyhow!("no held mouse button for cursor '{cursor_id}'"))?;
-        entry.vptr.button(0, btn, ButtonState::Released);
+        entry.vptr
+            .button(super::event_time_ms(), btn, ButtonState::Released);
         entry.vptr.frame();
         roundtrip_on_persistent(cursor_id)?;
         entry.held.remove(&btn);
