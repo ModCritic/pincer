@@ -117,7 +117,7 @@ crates.io at the versions listed; Pincer's own files are not affected.
 | foldhash | 0.1.5 | Zlib | Zlib |
 | foldhash | 0.2.0 | Zlib | Zlib |
 | fontdue | 0.9.3 | MIT OR Apache-2.0 OR Zlib | MIT |
-| form_urlencoded | 1.2.2 | MIT OR Apache-2.0 | MIT |
+| form_urlencoded | 1.2.3 | MIT OR Apache-2.0 | MIT |
 | fraction | 0.15.4 | MIT OR Apache-2.0 | MIT |
 | fs2 | 0.4.3 | MIT/Apache-2.0 | MIT |
 | funty | 2.0.0 | MIT | MIT |
@@ -281,7 +281,7 @@ crates.io at the versions listed; Pincer's own files are not affected.
 | uniffi_pipeline | 0.31.0 | MPL-2.0 | MPL-2.0 |
 | universal-hash | 0.6.1 | MIT OR Apache-2.0 | MIT |
 | unsafe-libyaml | 0.2.11 | MIT | MIT |
-| url | 2.5.8 | MIT OR Apache-2.0 | MIT |
+| url | 2.5.9 | MIT OR Apache-2.0 | MIT |
 | utf8_iter | 1.0.4 | Apache-2.0 OR MIT | MIT |
 | uuid | 1.23.1 | Apache-2.0 OR MIT | MIT |
 | uuid-simd | 0.8.0 | MIT | MIT |
@@ -3188,7 +3188,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### form_urlencoded 1.2.2
+### form_urlencoded 1.2.3
 
 ```text
 Copyright (c) 2013-2016 The rust-url developers
@@ -3935,7 +3935,7 @@ Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 ```
 
-### idna 1.1.0, percent-encoding 2.3.2, url 2.5.8
+### idna 1.1.0, percent-encoding 2.3.2, url 2.5.9
 
 ```text
 Copyright (c) 2013-2025 The rust-url developers
