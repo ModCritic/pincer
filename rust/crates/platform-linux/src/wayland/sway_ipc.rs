@@ -193,13 +193,11 @@ fn wait_for_container_focus(id: u64, timeout: std::time::Duration) -> bool {
     }
 }
 
-/// Briefly focus one compositor-attested container, run `body`, then restore
-/// the previously focused container. The caller must already have verified the
-/// target container's PID and id through [`window_for_id`].
-pub fn with_focused_container<T>(
-    id: u64,
-    body: impl FnOnce() -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
+/// Focus one compositor-attested container and wait until Sway reports it
+/// focused. Returns the container that had focus before, or `None` when the
+/// target already had it or nothing was focused. The caller must already have
+/// verified the target container's PID and id through [`window_for_id`].
+pub fn focus_exact_container(id: u64) -> anyhow::Result<Option<u64>> {
     let prior = list_windows()
         .ok_or_else(|| anyhow::anyhow!("Sway IPC tree is unavailable"))?
         .into_iter()
@@ -211,19 +209,48 @@ pub fn with_focused_container<T>(
     if !wait_for_container_focus(id, std::time::Duration::from_millis(500)) {
         anyhow::bail!("Sway did not confirm focus on exact container {id}");
     }
+    Ok(prior.filter(|prior| *prior != id))
+}
+
+/// Focus `prior` again, as it was before [`focus_exact_container`].
+pub fn restore_prior_container(prior: u64) -> anyhow::Result<()> {
+    if !focus_container(prior) {
+        anyhow::bail!("Sway could not restore prior container {prior}");
+    }
+    if !wait_for_container_focus(prior, std::time::Duration::from_millis(500)) {
+        anyhow::bail!("Sway did not confirm restored container {prior}");
+    }
+    Ok(())
+}
+
+/// After a held button's release, focus `prior` again, but only while
+/// `target` (the container the press focused) still has focus and `prior`
+/// still exists: a focus change made during the hold, by the user or by the
+/// target closing, is left alone. Returns whether focus was restored.
+pub fn restore_prior_after_hold(target: u64, prior: u64) -> anyhow::Result<bool> {
+    let windows =
+        list_windows().ok_or_else(|| anyhow::anyhow!("Sway IPC tree is unavailable"))?;
+    if !restore_wanted_after_hold(&windows, target, prior) {
+        return Ok(false);
+    }
+    restore_prior_container(prior)?;
+    Ok(true)
+}
+
+fn restore_wanted_after_hold(windows: &[Window], target: u64, prior: u64) -> bool {
+    windows.iter().any(|w| w.id == target && w.focused) && windows.iter().any(|w| w.id == prior)
+}
+
+/// Briefly focus one compositor-attested container, run `body`, then restore
+/// the previously focused container. The caller must already have verified the
+/// target container's PID and id through [`window_for_id`].
+pub fn with_focused_container<T>(
+    id: u64,
+    body: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let prior = focus_exact_container(id)?;
     let result = body();
-    let restore = prior
-        .filter(|prior| *prior != id)
-        .map(|prior| {
-            if !focus_container(prior) {
-                anyhow::bail!("Sway could not restore prior container {prior}");
-            }
-            if !wait_for_container_focus(prior, std::time::Duration::from_millis(500)) {
-                anyhow::bail!("Sway did not confirm restored container {prior}");
-            }
-            Ok(())
-        })
-        .transpose();
+    let restore = prior.map(restore_prior_container).transpose();
     match (result, restore) {
         (Ok(value), Ok(_)) => Ok(value),
         (Err(error), Ok(_)) => Err(error),
@@ -246,6 +273,44 @@ pub fn window_origin_for_title(title: &str) -> Option<(i32, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn window(id: u64, focused: bool) -> Window {
+        Window {
+            id,
+            pid: 1,
+            title: format!("w{id}"),
+            app_id: String::new(),
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+            content_x: 0,
+            content_y: 0,
+            focused,
+            visible: true,
+            fullscreen: false,
+        }
+    }
+
+    #[test]
+    fn a_hold_gives_focus_back_only_while_its_target_still_has_it() {
+        // The press focused 5; 6 had focus before.
+        assert!(restore_wanted_after_hold(
+            &[window(5, true), window(6, false)],
+            5,
+            6
+        ));
+        // Focus moved during the hold (the user clicked 7): leave it there.
+        assert!(!restore_wanted_after_hold(
+            &[window(5, false), window(6, false), window(7, true)],
+            5,
+            6
+        ));
+        // The window that had focus before is gone.
+        assert!(!restore_wanted_after_hold(&[window(5, true)], 5, 6));
+        // The target closed and Sway moved focus on its own.
+        assert!(!restore_wanted_after_hold(&[window(6, true)], 5, 6));
+    }
 
     #[test]
     fn parses_nested_and_floating_windows() {

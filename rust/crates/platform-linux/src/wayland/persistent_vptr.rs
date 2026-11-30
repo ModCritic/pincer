@@ -19,7 +19,8 @@
 //! - First `press` for a cursor_id binds a fresh `ZwlrVirtualPointerV1`,
 //!   presses the button, adds to the held-button set, roundtrips. It
 //!   activates nothing: the caller runs it inside
-//!   [`crate::wayland::with_target_foreground`], which focused the target.
+//!   [`crate::wayland::with_target_foreground_until_release`], which focused
+//!   the target and keeps it focused until the release.
 //! - Subsequent `move_to` calls emit `motion_absolute` on the same vptr (no
 //!   activate — would steal focus mid-drag) and roundtrip.
 //! - `release` emits a button release, removes from the held set; if the
@@ -276,7 +277,8 @@ fn roundtrip_on_persistent(cursor_id: &str) -> anyhow::Result<()> {
 // ── public API ────────────────────────────────────────────────────────────
 
 /// Press and HOLD `button` (evdev code) at output coordinates `(x, y)` on the
-/// toplevel the caller's [`crate::wayland::with_target_foreground`] focused.
+/// toplevel the caller's [`crate::wayland::with_target_foreground_until_release`]
+/// focused.
 /// Subsequent `move_to` / `release` calls targeting the same `cursor_id`
 /// reuse the same virtual-pointer device, so the compositor treats the
 /// sequence as one logical drag rather than as independent clicks. Errors if
@@ -311,15 +313,25 @@ pub fn move_to(cursor_id: &str, x: i32, y: i32) -> anyhow::Result<()> {
 }
 
 /// Release `button` on the held cursor. If no other buttons remain held the
-/// virtual-pointer is destroyed and its Wayland connection torn down.
+/// virtual-pointer is destroyed and its Wayland connection torn down. Then
+/// the focus the press took is put back
+/// ([`crate::wayland::restore_focus_after_release`]); every release path
+/// (mouse_button_up, the session end, a press that landed after its call
+/// gave up) comes through here.
 pub fn release(cursor_id: &str, button: u8) -> anyhow::Result<()> {
     let (tx_r, rx_r) = bounded(1);
-    tx().send(Cmd::Release {
-        cursor_id: cursor_id.to_string(),
-        button,
-        reply: tx_r,
-    })
-    .map_err(|e| anyhow::anyhow!("pincer-persistent-vptr thread is dead: {e}"))?;
-    rx_r.recv()
-        .map_err(|e| anyhow::anyhow!("reply channel closed: {e}"))?
+    let result = tx()
+        .send(Cmd::Release {
+            cursor_id: cursor_id.to_string(),
+            button,
+            reply: tx_r,
+        })
+        .map_err(|e| anyhow::anyhow!("pincer-persistent-vptr thread is dead: {e}"))
+        .and_then(|()| {
+            rx_r.recv()
+                .map_err(|e| anyhow::anyhow!("reply channel closed: {e}"))?
+        });
+    // Even when the release failed: the hold is over for the tool layer.
+    super::restore_focus_after_release(cursor_id);
+    result
 }

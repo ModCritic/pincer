@@ -1777,6 +1777,122 @@ pub fn with_target_foreground<T>(
     )
 }
 
+/// The focus a held button owes back: `prior` had focus before the press
+/// focused `target`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldFocusRestore {
+    target: u64,
+    prior: u64,
+}
+
+/// Restores owed per cursor id, from a held press until its release.
+fn held_focus_restores() -> &'static Mutex<HashMap<String, HeldFocusRestore>> {
+    static OWED: OnceLock<Mutex<HashMap<String, HeldFocusRestore>>> = OnceLock::new();
+    OWED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// [`with_target_foreground`] for the press of a held button: focus the exact
+/// target and run `press`, but leave the target focused until that cursor's
+/// button is released, when [`restore_focus_after_release`] puts the prior
+/// focus back. Restoring right after the press sent the target a keyboard
+/// leave with a newer serial while the button was down; GTK3 started its
+/// drag-and-drop with that serial, and Sway 1.12 (wlroots) refused the drag
+/// (`wl_data_source.cancelled`), so nothing could be dragged out of a window
+/// that did not have focus before. Only Sway holds a button here (it needs
+/// the wlroots virtual pointer and Sway IPC); every other adapter keeps the
+/// immediate restore of [`with_target_foreground`].
+pub fn with_target_foreground_until_release<T>(
+    pid: u32,
+    window_id: u64,
+    cursor_id: &str,
+    press: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let Some(window) = sway_ipc::window_for_id(window_id) else {
+        return with_target_foreground(pid, window_id, press);
+    };
+    let _target_guard = bind_foreground_target(pid, window_id);
+    if window.pid != pid {
+        anyhow::bail!(
+            "foreground_unavailable: Sway window {window_id} belongs to pid {}, not pid {pid}",
+            window.pid
+        );
+    }
+    let prior = sway_ipc::focus_exact_container(window_id)?;
+    let result = press();
+    match (result, prior) {
+        (Ok(value), Some(prior)) => {
+            // A restore still owed for this cursor (a hold dropped without a
+            // release) keeps its prior: that one is the user's focus.
+            held_focus_restores()
+                .lock()
+                .unwrap()
+                .entry(cursor_id.to_owned())
+                .or_insert(HeldFocusRestore {
+                    target: window_id,
+                    prior,
+                });
+            Ok(value)
+        }
+        (Err(error), Some(prior)) => match sway_ipc::restore_prior_container(prior) {
+            Ok(()) => Err(error),
+            Err(restore) => Err(error.context(format!(
+                "the prior Sway focus also could not be restored: {restore}"
+            ))),
+        },
+        (result, None) => result,
+    }
+}
+
+/// After the release of `cursor_id`'s held button: put back the focus its
+/// press took, if one is owed, while the target still has focus. A failure
+/// is logged, not returned: the button is up either way.
+pub fn restore_focus_after_release(cursor_id: &str) {
+    let owed = {
+        let mut restores = held_focus_restores().lock().unwrap();
+        let Some(owed) = restores.remove(cursor_id) else {
+            return;
+        };
+        if hand_over_held_focus(&mut restores, owed) {
+            return;
+        }
+        owed
+    };
+    match sway_ipc::restore_prior_after_hold(owed.target, owed.prior) {
+        Ok(true) => {}
+        Ok(false) => tracing::debug!(
+            "held button on Sway container {} released; focus moved during the hold, \
+             so container {} is not refocused",
+            owed.target,
+            owed.prior
+        ),
+        Err(error) => tracing::warn!(
+            "held button on Sway container {} released, but the prior focus {} could not \
+             be restored: {error}",
+            owed.target,
+            owed.prior
+        ),
+    }
+}
+
+/// Another cursor still holds a button in a window it focused away from
+/// `released`'s target (its prior is that target): that hold owes the focus
+/// back to `released`'s target, which is no longer right once `released` is
+/// up. Hand it `released`'s own prior, so the last release of the two puts
+/// back the focus from before the first press. Returns whether it did.
+fn hand_over_held_focus(
+    restores: &mut HashMap<String, HeldFocusRestore>,
+    released: HeldFocusRestore,
+) -> bool {
+    let Some(later) = restores
+        .values_mut()
+        .find(|later| later.prior == released.target)
+    else {
+        return false;
+    };
+    later.prior = released.prior;
+    true
+}
+
 /// Query the first `wl_output`'s pixel dimensions via a short Wayland
 /// roundtrip, independent of the virtual-pointer protocol. Used by the libei
 /// fallback (which never opens a `VptrSession`) to reproduce the vptr path's
@@ -4033,10 +4149,27 @@ mod tests {
             .0
     }
 
+    #[test]
+    fn a_released_hold_hands_its_prior_focus_to_the_hold_above_it() {
+        let mut owed = HashMap::new();
+        // Cursor a pressed in 10 while 1 had focus; then cursor b pressed in
+        // 20 while 10 had focus. a is released first.
+        let hold = |target, prior| HeldFocusRestore { target, prior };
+        owed.insert("b".to_owned(), hold(20, 10));
+        assert!(hand_over_held_focus(&mut owed, hold(10, 1)));
+        assert_eq!(owed["b"], hold(20, 1));
+        // A release unrelated to any other hold restores on its own.
+        let c = hold(30, 2);
+        assert!(!hand_over_held_focus(&mut owed, c));
+        assert_eq!(owed["b"].prior, 1);
+    }
+
     /// Every window-addressed native Wayland pointer and keyboard tool
     /// sends its input inside `with_target_foreground`, which checks the
     /// exact pid and window with a compositor adapter, focuses it, restores
-    /// the prior focus and refuses when no adapter can prove the target.
+    /// the prior focus (a held press, after its release, through
+    /// `with_target_foreground_until_release`) and refuses when no adapter
+    /// can prove the target.
     /// The window-addressed wrappers that activated without it
     /// (`activate_window_for_input` and the `click` / `hotkey` / `drag` /
     /// `scroll` built on it) checked no pid and restored nothing; this keeps
@@ -4062,9 +4195,15 @@ mod tests {
             ("mouse_button_down", "impl Tool for MouseButtonDownTool {"),
         ] {
             let body = item_source(source, start);
+            // A held press keeps the target focused until its release.
+            let guard = if tool == "mouse_button_down" {
+                "crate::wayland::with_target_foreground_until_release(pid, xid, &cid, ||"
+            } else {
+                "crate::wayland::with_target_foreground(pid, xid, ||"
+            };
             assert!(
-                body.contains("crate::wayland::with_target_foreground(pid, xid, ||"),
-                "{tool} must send native Wayland input inside with_target_foreground"
+                body.contains(guard),
+                "{tool} must send native Wayland input inside {guard}"
             );
             for unguarded in [
                 "activate_window_for_input",

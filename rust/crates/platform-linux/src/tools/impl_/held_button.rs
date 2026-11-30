@@ -658,9 +658,11 @@ impl Tool for MouseButtonDownTool {
         let foreground = delivery.is_foreground();
         let result = if is_wl {
             // The persistent virtual pointer presses inside the exact-target
-            // foreground guard click uses, and like the X11 foreground press
-            // below, the hold is recorded as the press lands, or the button
-            // released at once when the call already gave up.
+            // foreground guard, which keeps the target focused until the
+            // release (a restore during the hold broke drag-and-drop on Sway).
+            // Like the X11 foreground press below, the hold is recorded as the
+            // press lands, or the button released at once when the call
+            // already gave up.
             let cid = cursor_id.clone();
             let release_cid = cursor_id.clone();
             let (output_x, output_y) = persistent_pointer_coordinates(
@@ -685,7 +687,7 @@ impl Tool for MouseButtonDownTool {
                 foreground_budget(0),
                 move || {
                     crate::wayland::ensure_pointer_route(pid, xid, true)?;
-                    crate::wayland::with_target_foreground(pid, xid, || {
+                    crate::wayland::with_target_foreground_until_release(pid, xid, &cid, || {
                         crate::wayland::persistent_vptr::press(&cid, output_x, output_y, button)
                     })
                 },

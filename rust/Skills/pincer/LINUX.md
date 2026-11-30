@@ -404,6 +404,13 @@ driver selects a backend from compositor capabilities:
 
 - Sway and other wlroots compositors use foreign-toplevel discovery,
   wlr-screencopy, virtual pointer, and virtual keyboard protocols.
+- A held button (`mouse_button_down`, `mouse_drag`, `mouse_button_up`) needs
+  the wlroots virtual pointer and Sway IPC, so on native Wayland it works on
+  Sway only. The target keeps focus from the press until the release, so a
+  drag-and-drop out of it can start; then the window that had focus before
+  gets it back, unless focus moved during the hold. GNOME and KDE Plasma
+  refuse a held button with `foreground_unavailable` in every build, before
+  focusing anything; `drag` does a press, move and release in one call.
 - Hyprland has separate discovery and capture adapters. Its optional plugin
   defaults to discovery-only; the opt-in input v3 source candidate has the
   qualification and validation limits below. Do not inherit Sway coverage.
