@@ -57,8 +57,9 @@ foreground escalation rules in [RUNTIME.md](RUNTIME.md#foreground-boundary).
 
 ### Browser recording feedback
 
-On macOS and Windows, ref- and coordinate-targeted browser mutations drive the
-same session-scoped agent cursor overlay as native window actions.
+On Linux, macOS and Windows, `browser_click`, `browser_type` and
+`browser_pointer` drive the same session-scoped agent cursor overlay as native
+window actions; `browser_download` and `browser_set_input_files` do not.
 `browser_click` and click-like pointer actions glide to the live page target
 and pulse; `browser_type` glides to and pulses the editable target; hover and
 scroll glide without a click pulse. This feedback is visual-only: it never
@@ -193,7 +194,10 @@ route only on a trusted machine and only when an isolated profile cannot
 satisfy the task.
 
 ```bash
-# Start the runtime with the trusted standard-mode launch grant.
+# Start a new runtime with the trusted standard-mode launch grant. When
+# `pincer mcp` connects to a daemon (the macOS default, --socket, or after the
+# computer-history preview was admitted) that is already running, it refuses
+# --grant; restart that daemon with the same --grant.
 pincer mcp --grant existing-profile
 ```
 
@@ -397,15 +401,18 @@ browser_click
 ```
 
 `trusted` is the default and models browser input through CDP's Input domain.
-Before dispatch, the driver refreshes the element box and hit-tests the point.
-It refuses stale, covered, or ambiguous targets.
+Before dispatch, the driver refreshes the element's layout box and clicks its
+center. It refuses a stale binding or ref, but it does not hit-test the point,
+so snapshot again if something may now cover the target.
 
 Standalone Chromium on Linux can activate its native window when trusted CDP
-pointer input is used. Pincer detects that limitation and returns
-`browser_input_trust_unavailable` before dispatch instead of claiming
-background delivery. Chrome and Edge on Windows, and Chrome on macOS, deliver
-trusted input in the background, including to an inactive (hidden) tab,
-without activating or raising the browser window.
+pointer input is used. Pincer detects that limitation and, with the default
+`delivery_mode:"background"`, returns `browser_input_trust_unavailable` before
+dispatch instead of claiming background delivery; pass
+`delivery_mode:"foreground"` when the browser window may activate. Chrome and
+Edge on Windows, and Chrome on macOS, deliver trusted input in the background,
+including to an inactive (hidden) tab, without activating or raising the
+browser window.
 
 When the application semantics allow a synthetic JavaScript click, request it
 explicitly with a current ref:
@@ -456,13 +463,15 @@ Use `browser_pointer` for `hover`, `right_click`, `double_click`, `scroll`, and
 `browser_click`. Hover, right-click, double-click, and drag require a ref that
 declares `pointer`. Scroll accepts either `scroll` or `pointer`; a plain
 overflow container can therefore be scrollable without gaining click, hover,
-or drag authority. The synthetic route requires a current ref; drag also
-requires `destination_ref` in the same proven frame. Coordinate origins and
-destinations are available only where the trusted route can preserve the
-requested posture. A plain element such as a `div` with mouse listeners is
-listed only as a content ref without actions, so hover or drag it by `x`/`y`:
-viewport CSS pixels, which you can read from `get_browser_state` with
-`include_screenshot:true` (image pixels times `pixel_to_css_scale_x`/`_y`).
+or drag authority. The synthetic route requires a current origin ref; a
+synthetic drag takes either a `destination_ref` in the same proven frame or
+`to_x`/`to_y` when the origin ref is in the main frame. Coordinate origins are
+available only where the trusted route can preserve the requested posture. A
+plain element such as a `div` whose mouse listeners were added from script,
+with no `onclick` attribute, no `tabindex` other than `-1` and no pointer
+cursor, is listed only as a content ref without actions, so hover or drag it
+by `x`/`y`: viewport CSS pixels, which you can read from `get_browser_state`
+with `include_screenshot:true` (image pixels times `pixel_to_css_scale_x`/`_y`).
 
 ```text
 browser_pointer
@@ -502,12 +511,17 @@ only the assigned file count. Paths are redacted from trajectory arguments.
 `browser_download` clicks one exact ref and saves the download in an existing
 canonical absolute `destination_root`. It correlates browser download events
 to the exact frame, serializes Chromium's browser-wide download setting, and
-restores that setting on every outcome. The file keeps the page's suggested
-filename, sanitized (path separators, control characters and characters
-Windows forbids become `_`, leading dots are removed), and gets a numbered
-suffix such as `report (1).txt` instead of overwriting an existing file. The
-result carries `file_name`, `bytes` and an opaque `download_id`; the file is
-`destination_root/file_name`. It never returns the source URL or a local
+restores that setting on every outcome. The file keeps the last path component
+of the page's suggested filename, sanitized (control characters, characters
+Windows forbids, and the zero-width and bidirectional formatting characters
+U+200B to U+200F, U+202A to U+202E, U+2066 to U+2069 and U+FEFF become `_`;
+leading and trailing dots and whitespace are removed), and gets a numbered
+suffix such as `report (1).txt` instead of overwriting an existing file. If
+nothing usable is left of the suggested name, the file is named `download`. If
+the name and its 99 numbered variants are all taken, or the file cannot be
+renamed, it keeps its `download_id` as its name; `file_name` always gives the
+name it got. The result carries `file_name`, `bytes` and an opaque
+`download_id`; the file is `destination_root/file_name`. It never returns the source URL or a local
 path. The tool is annotated destructive, so the MCP client may ask the user
 before each call; calls that do not come through an MCP client are refused
 with `browser_consent_required`.
@@ -535,8 +549,8 @@ AX/PX ladder for browser chrome.
 | Surface                                    | Typed state and mutation                                                 | Important boundary                                              |
 | ------------------------------------------ | ------------------------------------------------------------------------ | --------------------------------------------------------------- |
 | Chrome / Edge on Windows                   | Exact binding, refs, navigation, typing, trusted or explicit DOM click   | Must run in an interactive user session, not Session 0          |
-| Chrome / Edge on macOS                     | Exact binding, refs, navigation, typing, explicit DOM click              | Trusted standalone click refuses to preserve background posture |
-| Chrome / Chromium on Linux X11             | Exact binding, refs, navigation, typing, explicit DOM click              | Trusted standalone click refuses to preserve background posture |
+| Chrome / Edge on macOS                     | Exact binding, refs, navigation, typing, trusted or explicit DOM click   | Existing-profile attach refuses background on the user's Space  |
+| Chrome / Chromium on Linux X11             | Exact binding, refs, navigation, typing, trusted or explicit DOM click   | Trusted standalone click needs `delivery_mode:"foreground"`     |
 | Chromium on validated Wayland setups       | Exact binding only when compositor identity is provable                  | Generic/ambiguous compositor identity refuses mutation          |
 | Electron                                   | Exact single-page routes where endpoint and host relationship are proven | Do not infer support for arbitrary embedded webviews            |
 | Safari / Firefox                           | Native window state only                                                 | Typed page mutation is not supported yet                        |
@@ -558,11 +572,20 @@ result from the current host, process, window, session, and tab.
 - `browser_binding_ambiguous` or heuristic binding: resolve the native-window
   ambiguity and bind again; do not mutate.
 - `browser_ref_stale`: snapshot again and use a new ref.
-- `browser_action_unavailable`: choose a ref that declares the requested
-  action; never treat a readable `content_ref` as clickable or editable.
-- `browser_input_trust_unavailable`: either request `dom_event` when its
-  semantics are acceptable or use the native action ladder. Do not foreground
-  the browser while calling the action background.
+- `browser_action_unavailable`: if `detail.next_call` is `browser_dialog`,
+  resolve the open dialog first; if the ref does not declare the requested
+  action, choose a ref that does, and never treat a readable `content_ref` as
+  clickable or editable. The same code also reports a failed or timed-out
+  download, a missing dialog or stale `dialog_id`, and a synthetic
+  `browser_pointer` action whose delivery was not proven; read the message.
+- `browser_input_trust_unavailable`: from `browser_click` or
+  `browser_pointer`, either request `dom_event` with a ref when its semantics
+  are acceptable, pass `delivery_mode:"foreground"` when the browser window
+  may activate, or use the native action ladder; from `browser_dialog` on
+  Linux, retry with `delivery_mode:"foreground"`; from `browser_type`, the ref
+  is not an editable element or could not be focused for input. When
+  `detail.retryable` is `false`, delivery is unknown: verify the page before
+  any retry. Do not foreground the browser while calling the action background.
 - closed tab, moved tab, browser restart, or reconnect: discard capabilities
   and bind again.
 

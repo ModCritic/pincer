@@ -21,9 +21,9 @@ Over MCP, use the advertised `tools/list` contract, and `health_report` in place
 | CLI without a named session                | Disposable implicit lease, cleaned up after the response                             |
 | Persistent MCP/SDK connection              | One private transport lifecycle; implicit or explicitly named runs live within it    |
 
-Use the CLI by default when a shell is available, or the existing MCP connection when the caller provides one. A multi-call CLI workflow must pass the same nonempty, non-`default` label on every call that accepts it. Tools without a public session parameter, particularly recording controls, need one persistent MCP connection for a coherent lifecycle.
+Use the CLI by default when a shell is available, or the existing MCP connection when the caller provides one. A multi-call CLI workflow must pass the same nonempty, non-`default` label on every call that accepts it. Recording controls accept `session` too. Keep a recording and its actions on one persistent MCP connection or one named CLI session, because an unnamed one-shot CLI call ends its session after the response.
 
-Bare MCP owns a runtime on Windows/Linux and uses the signed service identity on macOS. `pincer mcp --socket <endpoint>` explicitly selects a service. One-shot CLI calls are service-backed. Starting a process that serves MCP is not the same as connecting a client: use the harness's MCP integration, not independent shell writes to a dead stdin.
+Bare MCP owns a runtime on Windows/Linux (unless the computer-history preview was admitted, in which case it connects to the service as on macOS) and uses the signed service identity on macOS. `pincer mcp --socket <endpoint>` explicitly selects a service. One-shot CLI calls are service-backed. Starting a process that serves MCP is not the same as connecting a client: use the harness's MCP integration, not independent shell writes to a dead stdin.
 
 For missing software, use the installation instructions in [README.md](README.md) with user approval. This build has no update check or self-update command. After an approved install, check both the executable and daemon.
 
@@ -81,7 +81,8 @@ pincer mcp --socket <path>
 
 `pincer mcp` rejects these flags. A direct `pincer mcp` runtime takes the
 same choice from `PINCER_PERMISSION_MODE`, `PINCER_CAPABILITY_MANIFEST_FILE`
-and `PINCER_CAPABILITY_MANIFEST_APPROVED`.
+and `PINCER_CAPABILITY_MANIFEST_APPROVED`, plus
+`PINCER_DANGEROUSLY_BYPASS_APPROVALS=1` for `unrestricted`.
 
 Capability manifest v3 omits file-level `mode` and `ask.tools`. Its
 `allow.tools` list is nonempty. Lifetime fields are optional in `standard` and
@@ -116,7 +117,7 @@ grant, caller identity, or bearer credential.
 
 ## Cursor feedback
 
-Keep the agent overlay visible while controlling pointer or keyboard input. Cursor-bearing and keyboard actions re-show it automatically. The overlay indicates activity, not proof that input landed.
+Keep the agent overlay visible while controlling pointer or keyboard input. Cursor-bearing and keyboard actions re-show it automatically after it idles out; after `set_agent_cursor_enabled` with `enabled: false`, only Linux actions show it again (macOS and Windows keep it hidden until `enabled: true`). The overlay indicates activity, not proof that input landed.
 
 On Linux, ordinary `move_cursor({x,y})` moves only this synthetic cursor. The real-pointer tools, `move_cursor` with `scope:"desktop"` and `move_along_path` (which also brings a targeted window to front), must not be used unless the user asked for real-pointer control; their schemas in `tools/list` give their target forms.
 
@@ -124,7 +125,7 @@ Pixel `click` already animates the cursor. Do not precede it with `move_cursor` 
 
 The default theme provides session-colored pointer/glow, action marks, and activity animations. Named sessions have stable palette colors. Native hosts own delivery/target badges separately from theme artwork; cursor state is scoped to the private lifecycle.
 
-`set_agent_cursor_enabled` controls idle visibility. `set_agent_cursor_motion` takes `style` (`signature_arc` default, `spring_settle`, `magnetic`, `comet_swoop`, `adaptive`, `classic`), `timing` (`steady` default, `relaxed`, `calm`, `native`, `fitts`, `deliberate`, `fixed`), `effects` (`trail`, `glow`, `magnet`, `ripple`, `squish` as `on`, `off`, or `default`; `default` restores the style default, and an omitted effect keeps its current setting), and the arc knobs `start_handle`, `end_handle`, `arc_size`, `arc_flow` (bezier styles) plus `spring` and `turn_radius` (`classic`) where advertised. Choose preinstalled artwork with `set_agent_cursor_theme`; `cursor_id` on input tools is not a theme selector. Never supply inline theme code or arbitrary source paths through agent tools. The trusted local `cursor-theme` workflow owns validation, compilation, preview, installation, and removal.
+`set_agent_cursor_enabled` shows or hides the session's cursor. `set_agent_cursor_motion` takes `style` (`signature_arc` default, `spring_settle`, `magnetic`, `comet_swoop`, `adaptive`, `classic`), `timing` (`steady` default, `relaxed`, `calm`, `native`, `fitts`, `deliberate`, `fixed`), `glide_duration_ms` (for `fixed`, where 0 means 1430 ms; a nonzero value also fixes the duration under `native` or `steady`), `idle_hide_ms` (default 15000; 0 never hides), `dwell_after_click_ms` (default 80), `effects` (`trail`, `glow`, `magnet`, `ripple`, `squish` as `on`, `off`, or `default`; `default` restores the style default, and an omitted effect keeps its current setting), and the arc knobs `start_handle`, `end_handle`, `arc_size`, `arc_flow` (bezier styles) plus `spring` and `turn_radius` (`classic`) where advertised. Choose preinstalled artwork with `set_agent_cursor_theme`; `cursor_id` on input tools is not a theme selector. Never supply inline theme code or arbitrary source paths through agent tools. The trusted local `cursor-theme` workflow owns validation, compilation, preview, installation, and removal.
 
 Overlay operations need a suitable UI event loop. macOS direct SDK/MCP runtimes without a certified host main-thread adapter can return `facility_unavailable`; do not report that as a successful move. See [EMBEDDING.md](EMBEDDING.md).
 

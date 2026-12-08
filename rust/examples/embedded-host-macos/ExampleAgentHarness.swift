@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-// ExampleAgentHarness — minimal reference host for embedding pincer.
+// ExampleAgentHarness: minimal reference host for embedding pincer.
 // Mirrored verbatim in Skills/pincer/EMBEDDING.md ("Minimal host
-// example") — keep the two in sync.
+// example"): keep the two in sync.
 //
 // Runs the one-grant demo sequence from EMBEDDING.md end to end:
 //   1. Requests Accessibility + Screen Recording AS THE HOST (the only
@@ -11,7 +11,7 @@
 //   2. spawns an embedded pincer daemon plus its stdio MCP proxy and
 //      verifies attribution, takes a background screenshot,
 //      reads a background app's window state, and glides the agent-cursor
-//      overlay — with zero driver-side prompts.
+//      overlay, with zero driver-side prompts.
 //
 // Launched via `open` (see demo.sh) the app has no terminal, so all
 // output also goes to /tmp/pincer-embedded-demo.log.
@@ -28,21 +28,21 @@ func log(_ line: String) {
     logFile.write((line + "\n").data(using: .utf8)!)
 }
 
-// 1. Request both grants AS THE HOST — the only prompts in the whole flow.
+// 1. Request both grants AS THE HOST: the only prompts in the whole flow.
 let axOpts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
 let ax = AXIsProcessTrustedWithOptions(axOpts)
 let sr = CGRequestScreenCaptureAccess()
 log("host grants: accessibility: \(ax), screen recording: \(sr)")
 // Keep going even without grants: the run registers BOTH rows in one pass
-// (the AX request above, plus — on newer macOS, where the app only appears
-// in the Screen Recording pane after a real ScreenCaptureKit attempt — the
+// (the AX request above, plus, on newer macOS, where the app only appears
+// in the Screen Recording pane after a real ScreenCaptureKit attempt, the
 // embedded driver's live probe below, registered as THE HOST, which is the
 // point of embedding). Grant both in one Settings visit, then re-run.
 if !ax || !sr {
     log("after this run: grant the missing item(s) in System Settings, then re-run")
 }
 
-// 2. Spawn the daemon as a DIRECT child (never via `open`/NSWorkspace —
+// 2. Spawn the daemon as a DIRECT child (never via `open`/NSWorkspace:
 //    that breaks responsibility inheritance), then attach an MCP proxy.
 let driverPath = ProcessInfo.processInfo.environment["PINCER_PATH"]
     ?? "/usr/local/bin/pincer"
@@ -147,7 +147,7 @@ log("check_permissions: attribution: \(attribution) (want: host), " +
     "TCC matches host: \(permissionsMatchHost), " +
     "capturable: \(structured["screen_recording_capturable"] ?? "?")")
 
-// 5. Background AX read + window screenshot — proves both grants
+// 5. Background AX read + window screenshot: proves both grants
 //    inherited without focusing anything. launch_app resolves pid +
 //    windows without foregrounding; get_window_state returns the AX
 //    element tree AND a screenshot of the (background) window.
@@ -167,7 +167,7 @@ let hasTree = (state["structuredContent"] as? [String: Any])?["elements"] != nil
 log("get_window_state(Finder): tree: \(hasTree ? "ok" : "EMPTY"), " +
     "screenshot: \(images.count) image(s) (want: ≥1)")
 
-// 6. Agent-cursor glide — shows the overlay, no real-pointer move.
+// 6. Agent-cursor glide: shows the overlay, no real-pointer move.
 log("watch the agent cursor glide now (no real-pointer move)…")
 let cursor1 = call("move_cursor", ["x": 200, "y": 200])
 Thread.sleep(forTimeInterval: 2)

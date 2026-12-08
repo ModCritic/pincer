@@ -59,8 +59,13 @@ set the tag yourself, for example after building against an older glibc, pass
 `--plat-name manylinux_2_31_x86_64`.
 
 The wheel contains generated UniFFI bindings, a platform-specific Rust SDK
-library, and the `pincer` executable. `Pincer.create()` loads the runtime
-in the importing process and does not require the executable or daemon.
+library, and the `pincer` executable. On Linux and Windows,
+`Pincer.create()` loads the runtime in the importing process and does not
+require the executable or daemon. On macOS it first connects to the default
+daemon socket and, when `/Applications/Pincer.app` is installed, may launch it
+with `/usr/bin/open`; it falls back to the in-process runtime, with a one-time
+warning, only when no daemon answers. Call `Pincer.create(embedded=True)` or set
+`PINCER_EMBEDDED=1` to load the runtime in the importing process on macOS too.
 
 ## SDK example
 

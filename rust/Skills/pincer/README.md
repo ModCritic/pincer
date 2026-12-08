@@ -73,8 +73,8 @@ repository checkout is required. The installer keeps the flat Markdown layout.
 
 Browser work starts from the same native `(pid, window_id)` selection as every
 other app. `get_browser_state` binds that exact window to a session-scoped
-target and tab, then returns short-lived page refs for `browser_click`,
-`browser_type`, and `browser_navigate`.
+target and tab (the ids `browser_navigate` takes), then returns short-lived
+page refs for `browser_click`, `browser_type` and `browser_pointer`.
 
 Setup is never a hidden read side effect. `browser_prepare` requires explicit
 approval before launching a driver-managed profile or attaching to an existing
@@ -98,7 +98,8 @@ The skill is versioned with the driver binary it is bundled in. Back up personal
 The pack version does not identify the running daemon; inspect the live tool
 schema when versions differ. A source build bundles the pack from its own
 checkout, so `pincer skills install` run from that build installs the
-matching pack.
+matching pack where none is installed, and `pincer skills update` replaces an
+older one.
 
 From a local checkout, `scripts/install-local.sh` installs the source-built
 macOS driver as `pincer-local` and `PincerLocal.app`, without replacing

@@ -32,13 +32,15 @@ strict no-foreground:
 
 | `delivery_mode`          | Behavior on Windows                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `"background"` (DEFAULT) | Never fronts and **never raises/restacks** the target: macOS-aligned (mirrors CGEvent-to-pid). **Pixel clicks**: a UIA hit-test at the point first (accessibility-channel Invoke, works on UWP / WinUI3 / Win11 packaged apps, no flash); if that misses, coordinate-injected pen/touch, **but only when the target is the _visible_ window at that point**; PostMessage for plain Win32. It returns a structured `background_unavailable` error (rather than raising or fronting) when the target is **occluded** at the point, or the event kind is known-dropped (Chromium DOM mouse + key-combos, GTK buttons, VCL/LibreOffice accelerators, terminal / WPF text with no `element_token`). **No foreground swap and no z-order raise, ever.** |
-| `"foreground"`           | SendInput with brief `SetForegroundWindow(target)` → restore. The explicit, agent-chosen rung where fronting IS allowed: required to reach occluded targets, Chromium DOM content, GTK buttons, VCL accelerators, WPF drag, terminals, and canvas / custom-drawn surfaces with no UIA peer. Implemented for **every** input tool: `type_text` (SendInput Unicode via `send_text_synthesized`) and `scroll` (SendInput wheel via `send_wheel_synthesized`) included. The activation and restoration are scoped to that action.                                                                                                                                                                                                                       |
+| `"background"` (DEFAULT) | Never fronts and **never raises/restacks** the target, with the one exception below: macOS-aligned (mirrors CGEvent-to-pid). **Pixel clicks**: a UIA hit-test at the point first (accessibility-channel Invoke, works on UWP / WinUI3 / Win11 packaged apps, no flash); if that misses, coordinate-injected pen/touch, **but only when the target is the _visible_ window at that point**; PostMessage for plain Win32. Chromium windows skip the hit-test: a single left click is posted, other clicks are pen-injected. It returns a structured error (rather than raising or fronting): `background_occluded` when a pen-injected target is **occluded** at the point, `background_uipi_blocked` when a higher-integrity target blocks the injection, and `background_unavailable` when the event kind is known-dropped (for example Chromium keys, text and scroll, any scroll at `x,y`, WPF drags, VCL/LibreOffice accelerators, terminal / WPF text with no `element_token`) or a pen-injected click uses the middle button. **No foreground swap, ever.** The one z-order exception: an element click on an MSAA-only tree (LibreOffice) briefly raises the window and moves the real cursor for a SendInput click, then restores both. |
+| `"foreground"`           | SendInput with brief `SetForegroundWindow(target)` → restore. The explicit, agent-chosen rung where fronting IS allowed: required to reach occluded targets, Chromium keys, text and scroll, VCL accelerators, WPF drag, terminals, and canvas / custom-drawn surfaces with no UIA peer. Implemented for **every** input tool: `type_text` (SendInput Unicode via `send_text_synthesized`) and `scroll` (SendInput wheel via `send_wheel_synthesized`) included. Exceptions: foreground `scroll` does not activate the target (it only moves the real cursor over the point for the wheel event and back); foreground `drag` raises the window without activating it; `hotkey` on a XAML / UWP host uses the UIA accelerator path in either mode; and on ARM64, `type_text` to a `ConsoleWindowClass` window is refused in both modes. The activation and restoration are scoped to that action.                                                                                                                                                                                                                       |
 
-A `background` call never raises, restacks, flashes, or steals focus: no
+A `background` call never steals focus, and apart from that MSAA element
+click it never raises, restacks, or flashes: no
 z-order raise for occluded targets, no focus-activate for WPF drags, and no
 hidden focus-grab for keystrokes. When strict background delivery can't land,
-the tool returns `background_unavailable` and the agent decides whether to
+the tool returns `background_unavailable` (or `background_occluded` /
+`background_uipi_blocked`) and the agent decides whether to
 escalate to `delivery_mode:"foreground"`, the rung where fronting is
 explicitly opted into. Any other value, including `"auto"`, resolves to
 `"background"`; pass `delivery_mode:"foreground"` where fronting is needed.
@@ -51,7 +53,8 @@ PostMessage** (UWP Calculator, Win11 Notepad, WinUI3 apps, etc.). pincer
 turns the pixel coord into a UIA Invoke at that point and delivers
 through the accessibility channel: no flash, no focus steal. Only
 escalate to `delivery_mode:"foreground"` when you actually see a
-`background_unavailable` structured error. Retry only that action with
+`background_unavailable` (or `background_occluded` / `background_uipi_blocked`)
+structured error. Retry only that action with
 `delivery_mode:"foreground"`; pincer briefly activates the target, delivers
 the input, and restores the previous foreground.
 
@@ -71,12 +74,20 @@ costlier path; only use it for surfaces with no UIA peer.
   "structuredContent": {
     "code": "background_unavailable",
     "target_class": "Chrome_WidgetWin_1",
-    "event_kind": "mouse_click",
-    "escalation": { "recommended": "foreground", "reason": "occluded / known-dropped event kind" },
+    "event_kind": "key_combo",
+    "escalation": {
+      "recommended": "foreground",
+      "reason": "background input is dropped by this surface; retry this action with delivery_mode:\"foreground\"."
+    },
     "suggestion": "Retry this action with delivery_mode:\"foreground\"."
   }
 }
 ```
+
+A failed pen/touch injection uses the same shape plus a `cause` field, with
+`code:"background_occluded"` when the target is covered at the point or
+`code:"background_uipi_blocked"` when the target runs at a higher integrity
+level.
 
 Errors retain their diagnostic `escalation.recommended` hint. Successful
 action results use the narrower `escalation.target` contract instead (see
@@ -105,7 +116,7 @@ same trick that powers `send_key_synthesized`). Returns
 `{previous_fg_hwnd, now_fg_hwnd, landed_on_target}`: **check
 `landed_on_target`**. Without UIAccess, Windows' foreground-lock can still
 reject the swap (and a subsequent `delivery_mode:"foreground"` call will
-bail with the "Foreground swap … was rejected by Windows" diagnostic
+fail with a `foreground_unavailable` error that says no input was sent,
 rather than landing input on the wrong window). When that happens the
 target genuinely cannot be driven by SendInput/keystrokes in this session:
 use an interactively launched High-IL daemon. The reserved `pincer-uia`
@@ -129,11 +140,11 @@ frontmost state:
   helps but does not block activation for apps that call
   `SetForegroundWindow` themselves on startup (Edge, most browsers,
   Office, most installers). **Never use `Start-Process` to launch a
-  visible app.** Use `launch_app`: it goes through
-  `SW_SHOWNOACTIVATE` and wraps an internal `VK_NONAME keybd_event`
-  trick that the OS treats as "user activity from another window," so
-  the target's own `SetForegroundWindow` call is denied per Windows
-  focus-stealing prevention rules.
+  visible app.** Use `launch_app`: desktop apps start with
+  `SW_SHOWNOACTIVATE` and a polling restore of the previous foreground;
+  packaged apps are activated normally and Pincer then restores the
+  previous foreground, after a no-op `VK_NONAME keybd_event` that lets
+  Windows allow that restore.
 - **`& "C:\path\to\app.exe"` from PowerShell**: same as
   `Start-Process` on activation. PowerShell's `&` invocation operator
   spawns the process with foreground intent.
@@ -147,9 +158,10 @@ frontmost state:
 <url>`**: these are the Windows-shell equivalents of `open -a` /
   `open <url>` on macOS. They go through `IApplicationActivationManager`
   with the wrong activation kind and foreground the target. Use
-  `launch_app({aumid})` or `launch_app({urls})` instead: those route
-  through `IApplicationActivationManager::ActivateApplication` with
-  the correct flag combination that respects `SW_SHOWNOACTIVATE`.
+  `launch_app({aumid})` (`IApplicationActivationManager::ActivateApplication`,
+  then a restore of the previous foreground) or `launch_app({urls})`
+  (`ShellExecuteEx` with `SW_SHOWNOACTIVATE`, which hands them to the
+  default browser) instead.
 - **`SetForegroundWindow(hwnd)` / `BringWindowToTop(hwnd)` /
   `SwitchToThisWindow(hwnd, fAltTab)` / `ShowWindow(hwnd, SW_SHOW)` /
   `SetActiveWindow(hwnd)`**: all foreground the named window by
@@ -164,27 +176,36 @@ frontmost state:
   any handler in the topmost window at those coordinates fires, and
   for most apps the receiving window activates because input arrived
   from the OS-trusted pipeline. Use `click({pid, x, y})` or
-  `click({pid, element_token})` instead: both route per-pid and
-  never touch the OS cursor.
+  `click({pid, element_token})` instead: both route per-pid and, in
+  the default background mode, leave the OS cursor alone, except an
+  element click on an MSAA-only tree (LibreOffice), which moves it for
+  the click and puts it back.
 - **`SendInput(KEYBDINPUT)` with no target HWND**: same idea, it goes
   to the focused window, not your target. Use `hotkey({pid, keys:
-[...]})` which uses `PostMessage(WM_KEYDOWN/UP)` to the named pid's
-  focused window.
+[...]})`, which in the background posts `WM_KEYDOWN/UP` to the named
+  pid's focused window on ordinary Win32 targets, uses UIA accelerators
+  on XAML / UWP hosts, and returns `background_unavailable` where posted
+  keys are dropped (for example Chromium, LibreOffice and Tk windows).
 - **Keyboard shortcuts that semantically mean "focus here":
   Chromium / Edge / Firefox `Ctrl+L` (focus address bar),
   Explorer's `Ctrl+L` / `Alt+D` (focus path bar), `F6` (focus
   cycle).** These aren't pure key events: the receiving app
   interprets "user wants to type here" as activation intent and
-  raises its window to be key. Even when delivered to a backgrounded
-  pid via `hotkey`, the downstream app pulls focus. **For omnibox
-  navigation specifically**, the correct path is `launch_app({path:
-"...msedge.exe", urls: ["https://…"]})` (or `{aumid:
-"Microsoft.MicrosoftEdge.Stable_…!App", urls: [...]}`). No
+  raises its window to be key. Where a background `hotkey` delivers
+  them, the downstream app pulls focus; to a Chromium / Edge window a
+  background `hotkey` is refused with `background_unavailable`. **For omnibox
+  navigation specifically**, the correct path is `launch_app({urls:
+["https://…"]})`, which always opens the URL in the default browser
+  (`urls` is never passed to the app named by `path` or `aumid`). For a
+  particular browser, pass the URL on its command line:
+  `launch_app({path: "...msedge.exe", additional_arguments:
+["https://…"]})`. No
   omnibox dance, no `Ctrl+L`, no focus-steal. The browser opens the
   URL in a new window without activating it.
 - **Tab-switching shortcuts in browsers (`Ctrl+1..9`, `Ctrl+Tab`,
   `Ctrl+Shift+Tab`, `Ctrl+PageUp/Down`)** are visibly disruptive
-  even when delivered to a backgrounded pid. The app's key handler
+  whenever they reach the browser (a background `hotkey` to a Chromium
+  window is refused with `background_unavailable`). The app's key handler
   processes the shortcut, the window re-renders the new tab's
   content, the user sees their tabs flipping. Same as macOS:
   there is no UIA-only workaround: page content (HTML, DOM,
@@ -210,7 +231,11 @@ frontmost state:
 - **`taskkill /F /IM <exe>` to close an app the user is using**:
   not a focus-steal but a data-loss vector. Use
   `hotkey({pid, keys:["alt","f4"]})` and let the app close cleanly,
-  or ask the user first.
+  or ask the user first. In the background that hotkey is refused (retry
+  with `delivery_mode:"foreground"`) for Chromium / Electron, LibreOffice
+  and Tk windows and for WPF windows that are not in front; on a XAML /
+  UWP host it works only if a UIA element advertises Alt+F4
+  (accelerator key or name hint).
 
 Reading state is fine. Listing windows, reading registry, querying
 process info via `Get-Process`, calling `tasklist`, walking UIA trees
@@ -226,22 +251,21 @@ activation path which `SW_SHOWNORMAL`s it. Use `launch_app({name})` /
 
 **"Open \<app\>" in user speech means launch, not activate.**
 `pincer launch_app` is the one correct path for process startup:
-it's idempotent (no-op on a running app), returns the pid, and
-internally uses `SW_SHOWNOACTIVATE` plus the AppX-broker activation
-flow for packaged apps so the target's window comes up without
-becoming foreground. The macOS `FocusRestoreGuard` is replaced on
-Windows by the activation-deny dance: the launcher pumps a
-`VK_NONAME` keystroke before activating, which Windows interprets as
-"another app just had user activity" and rejects the target's own
-`SetForegroundWindow` call per [Windows focus-stealing prevention
+it returns the pid, but it does not check for a running instance, so
+calling it again for a desktop app starts another process. Desktop
+apps start with `SW_SHOWNOACTIVATE`. Packaged apps go through the
+AppX-broker activation flow, which may foreground them; Pincer then
+restores the previous foreground window, after pumping a no-op
+`VK_NONAME` keystroke so that the restore is not blocked by [Windows
+focus-stealing prevention
 rules](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow).
 
 **`launch_app` foreground-restore behaviour (Windows).** In addition to
-`SW_SHOWNOACTIVATE`, `launch_app` captures `GetForegroundWindow()` before
+`SW_SHOWNOACTIVATE`, a desktop `launch_app` captures `GetForegroundWindow()` before
 the spawn and schedules a post-spawn polling restore (every 100 ms for up
 to 3 s) that flips the foreground back to the prior window once the
-spawned app has actually activated. This mirrors the macOS
-`FocusRestoreGuard`. For `urls`-only invocations (open these links in the
+spawned app has actually activated. This mirrors the internal
+focus-steal suppressor of the macOS `launch_app`. For `urls`-only invocations (open these links in the
 default browser, no app-identifying field) the restore is **skipped**,
 because the user explicitly asked for the page to come up. The restore is
 best-effort: `SetForegroundWindow` from non-UIAccess processes is subject
@@ -252,22 +276,23 @@ at `tracing::trace!` and not surfaced as errors.
 the target is detected as a Chromium-family window (`Chrome_WidgetWin_*`
 class, covering every Chromium browser AND every Electron app: Chrome,
 Edge, Brave, Arc, Vivaldi, Slack, VS Code, Discord, Teams, Notion),
-`hotkey` with modifiers routes through `PostMessage(WM_KEYDOWN/UP)`
-instead of `SendInput`: no foreground swap. Chromium's
-`Browser::HandleKeyboardEvent` reads modifier state from the WM_KEYDOWN
-LPARAM bits, NOT from `GetKeyState`, so PostMessage delivery works for
-real accelerators (Ctrl+T, Ctrl+W, Ctrl+L, Ctrl+Shift+B, etc.). The
-SendInput-swap path (`send_key_synthesized`) remains the dispatch for
-**non-Chromium Win32 + modifiers**: classic apps (LibreOffice, FAR,
-classic Notepad) use `TranslateAccelerator` which requires the system
-modifier state updated, and PostMessage can't do that.
+a background `hotkey` returns `background_unavailable`: posted key
+messages do not reach the Chromium renderer. Retry it with
+`delivery_mode:"foreground"`, which uses the SendInput-swap path
+(`send_key_synthesized`). Other Win32 targets get
+`PostMessage(WM_KEYDOWN/UP)` in the background (unless refused as listed
+above) and SendInput only in foreground. Classic apps (LibreOffice, FAR,
+classic Notepad) use `TranslateAccelerator`, which requires the system
+modifier state updated, and PostMessage can't do that, so send their
+modifier shortcuts with `delivery_mode:"foreground"`.
 
 **`modifier` on a _background_ click is a Windows residual.** A
 backgrounded click delivers through UIA `Invoke` or `PostMessage`, and
-neither carries live keyboard state, so a `modifier` (Ctrl/Shift/etc.)
-passed alongside a `delivery_mode:"background"` click **is not honored**
-on Windows. The `modifier` parameter is part of the shared schema and is
-accepted everywhere; it only takes effect on the SendInput rung, i.e. a
+neither carries live keyboard state, so a `delivery_mode:"background"`
+click that passes a `modifier` (Ctrl/Shift/etc.) **is refused** on Windows
+with `background_unavailable`, and nothing is clicked. The `modifier`
+parameter is part of the shared schema, but on Windows it only works on
+the SendInput rung, i.e. a
 `delivery_mode:"foreground"` click, where SendInput sets real modifier state.
 If you need a modifier-click on Windows, escalate that one action to
 `foreground`. Reserve `bring_to_front` for the persistent focus-proxy exception
@@ -290,15 +315,16 @@ Windows-relevant notes:
   overloaded for AUMIDs); macOS takes `bundle_id` / `urls`. `name` is the
   portable fallback. See the AUMID section below.
 
-**Chromium pixel-click foreground polling restore.** `click({pid, x, y})`
-on a Chromium target falls through to `send_click_synthesized`
-(SendInput + brief foreground swap) because Chromium's input thread filters by
-queue-origin and PostMessage-delivered clicks don't fire DOM events. The
-synchronous restore inside `send_click_synthesized` covers the
-immediate swap; an additional polling guard (same shape as `launch_app`'s
-`FocusRestoreGuard`) catches the **asynchronous** Chromium re-activation
-that can happen as the renderer's input handler processes the click
-(focus().activate() / WebContents::Activate(), 100-500 ms later). The
+**Chromium pixel-click foreground polling restore.** A background
+`click({pid, x, y})` on a Chromium target does not swap the foreground:
+a single left click is posted (`WM_LBUTTONDOWN/UP`) and other buttons and
+counts are pen-injected. Only `delivery_mode:"foreground"` uses SendInput
+(`send_click_synthesized_active_mods`), which activates the target and does
+no synchronous restore. A polling guard (the same
+`restore_foreground_polling_best_effort` that `launch_app` uses) then
+restores the previous foreground once, when it sees the target's pid in
+front, and stops watching; it does not wait for a later Chromium
+re-activation (focus().activate() / WebContents::Activate()). The
 guard is gated on `GetWindowThreadProcessId(fg_now) == pid` so user
 Alt-Tabs are respected. The polling guard is asynchronous and best-effort,
 so the tool response is not proof that the previous foreground has already
@@ -319,7 +345,7 @@ For recording or browser preparation, use one persistent MCP connection.
 ### Intent → tool mapping
 
 If you find yourself reaching for the right column, something has
-gone wrong: re-read "The no-foreground contract" above.
+gone wrong: re-read "Background window delivery" above.
 
 | Intent                             | Use                                                                                             | Don't use                                                                            |
 | ---------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
@@ -333,7 +359,7 @@ gone wrong: re-read "The no-foreground contract" above.
 | Drag / drag-and-drop               | `drag({pid, from_x, from_y, to_x, to_y})`                                                       | `SendInput` with `MOUSEEVENTF_MOVE`, mouse_event                                     |
 | Screenshot                         | `get_window_state` (window) or authorized `get_desktop_state` (desktop)                         | `[System.Windows.Forms.Screen]::CopyFromScreen`, `nircmd savescreenshot`             |
 | Quit an app                        | ask the user first, then `hotkey({pid, keys:["alt","f4"]})`                                     | `taskkill /F`, `Stop-Process -Force`, `Get-Process \| Stop-Process`                  |
-| Hand a file/URL to an app          | `launch_app({urls:[<path>]})` (default app) or `{path: "...exe", args:[<file>]}` (specific app) | `& "app.exe" "file"`, `Invoke-Item`, shell associations                              |
+| Hand a file/URL to an app          | `launch_app({urls:[<path>]})` (default app) or `{path: "...exe", additional_arguments:[<file>]}` (specific app) | `& "app.exe" "file"`, `Invoke-Item`, shell associations                              |
 
 ### The narrow carve-out
 
@@ -353,7 +379,7 @@ When a pincer surprises you, diagnose pincer first:
   `get_window_state(pid, window_id)` and use `element_token` so the
   daemon can invoke the cached UIA element by identity instead of by
   point.
-- **`stale_element_token` / `No cached UIA state`?** You either
+- **`stale_element_token`?** You either
   skipped `get_window_state` this turn or used a token from an older
   snapshot. Snapshots are keyed on `(pid, window_id)`: tokens don't carry across windows of
   the same app. Re-snapshot with the same window_id you're about to
@@ -407,9 +433,9 @@ run the self-check:
    translate to the pincer equivalent from the mapping table.
 2. **Does this command move the user's real cursor?** (`SendInput`,
    `SetCursorPos` from inline C#, AutoHotkey scripts, `nircmd
-sendmouse`.) If yes, stop; use `click({pid, x, y})` which routes
-   per-HWND via PostMessage / per-element via UIA Invoke and never
-   warps the cursor.
+sendmouse`.) If yes, stop; use `click({pid, x, y})` which, in the
+   default background mode, routes per-HWND via PostMessage / per-element
+   via UIA Invoke and never warps the cursor.
 3. **Does this command bypass pincer entirely?** (PowerShell
    GUI scripts, AutoHotkey, `SendKeys`, AppleScript-equivalent
    automation tools.) If yes, stop; find the pincer tool that
@@ -453,11 +479,15 @@ your prior tool calls earned.
    tool-calling.
 4. **Permissions**: Windows has no TCC equivalent. pincer
    needs:
-   - No admin elevation for normal use (UIA, PostMessage, UWP
-     activation all work from a standard user token).
-   - UAC elevation **only** for `autostart` registration if a
-     system-wide scheduled task is requested (per-user task is
-     non-elevated and the default).
+   - No admin elevation for Win32 apps (UIA, PostMessage, UWP
+     activation all work from a standard user token). UWP /
+     AppContainer apps differ: the code's comments record that a
+     Medium-integrity process reads only a stub UIA tree from them,
+     which is why the autostart task runs the daemon at RunLevel Highest
+     (the user's elevated token).
+   - UAC elevation for `pincer autostart enable`: it registers the
+     per-user task at RunLevel Highest and shows a UAC prompt when run
+     from a non-elevated shell. There is no system-wide task option.
    - SmartScreen: on a fresh install, Windows Defender SmartScreen
      may flag the unsigned binary on first run. Click "More info →
      Run anyway" once.
@@ -500,9 +530,10 @@ Do not assume the window array is populated immediately on a cold launch.
 - **Before**: act with a token from the latest snapshot of the target
   window. Each read replaces that window's snapshot, keyed on
   `(pid, window_id)`, and lists the replaced ids in
-  `invalidated_snapshot_ids`; a token from a replaced snapshot, or from
-  another window of the same app, fails with `stale_element_token`,
-  which names the current snapshots.
+  `invalidated_snapshot_ids`; a token from a replaced snapshot fails
+  with `stale_element_token`, which names the current snapshots, and a
+  token used with another window's `window_id` fails with
+  `conflicting_element_target`.
 - **Verify**: at each checkpoint, read the UIA tree change (new value,
   new window, disappeared menu, disabled button) with `run_steps`
   `observe` or a `since:"latest"` read. This matters on Windows because
@@ -521,16 +552,22 @@ Two click addressing modes, both gated by `pid`:
 { "pid": 6004, "element_token": "s0000002a:22" }
 ```
 
-Looks up the exact cached UIA element from the named snapshot,
-fires `IUIAutomationInvokePattern::Invoke()` on it directly.
+Looks up the exact cached UIA element from the named snapshot and
+acts on it directly: `IUIAutomationInvokePattern::Invoke()`, or if that
+does not apply, Toggle, SelectionItem, then ExpandCollapse. On Chromium
+windows the click skips UIA: a single left click is posted at the
+element's center and other clicks are pen-injected there.
 
 Properties:
 
 - **No mouse cursor moves.** The click is a UIA RPC, not an input
-  event. The user's cursor stays where it is.
+  event. The user's cursor stays where it is. Exception: an element
+  from an MSAA-only tree (LibreOffice) gets a SendInput click that
+  briefly raises the window and moves the real cursor, then restores
+  both.
 - **No window activates.** UIA Invoke does not foreground the
   target.
-- **Z-order is irrelevant.** Works on backgrounded, occluded,
+- **Z-order is irrelevant** to a UIA pattern call. Works on backgrounded, occluded,
   minimized-but-not-iconic, and cross-virtual-desktop windows.
 - **Cross-process boundaries work.** UIA marshals across the
   `ApplicationFrameHost.exe` → inner UWP process boundary
@@ -538,12 +575,14 @@ Properties:
   click Win11 Calc buttons even though they live in a different
   process from the AppFrame HWND.
 - **Falls back to `PostMessage(WM_LBUTTONDOWN/UP)` to the deepest
-  child HWND** when the cached element doesn't expose
-  `InvokePattern` (most edit fields, custom-drawn widgets,
-  non-actionable elements). The fallback works for plain Win32 but
-  silently no-ops on UWP. Read the closed action `route`:
-  `accessibility` means UIA/MSAA and `synthetic_events` means the
-  targeted event fallback. Do not parse the human-readable text.
+  child HWND** when none of those patterns applies (most edit fields,
+  custom-drawn widgets, non-actionable elements); GTK, WPF and Tk
+  windows get a pen-injected click at the element instead, which needs
+  the window visible at that point. The PostMessage fallback works for
+  plain Win32 but silently no-ops on UWP. Read the closed action `route`:
+  `accessibility` means UIA/MSAA, `synthetic_events` means the posted
+  fallback, and `global_input` means pen injection. Do not parse the
+  human-readable text.
 
 This is the right path for **any** "click button N" or "click checkbox Y"
 intent. For a known application-menu hierarchy, prefer `invoke_menu`:
@@ -556,6 +595,8 @@ It uses `ExpandCollapsePattern` at intermediate hops and `InvokePattern` or
 `SelectionItemPattern` at the leaf, resolving the live UIA hierarchy again
 after every expansion. It refuses ambiguous, missing, or disabled segments and
 never falls back to pixels. Verify the command's semantic effect afterward.
+On Windows it activates the target window for the menu walk (unless it is
+already in front) and then restores the previous foreground.
 
 ### `(x, y)` mode (element px action / pixel)
 
@@ -563,21 +604,30 @@ never falls back to pixels. Verify the command's semantic effect afterward.
 { "pid": 6004, "window_id": 459672, "x": 446, "y": 671 }
 ```
 
-Window-client coordinates (origin at the top-left of the screenshot
-the agent saw). The driver:
+Window screenshot coordinates (origin at the top-left of the screenshot
+the agent saw, title bar included). The driver:
 
-1. Converts to screen coords via `ClientToScreen(hwnd, ...)`.
+1. Scales them by the screenshot ratio and offsets them from the
+   window's DWM frame (`DWMWA_EXTENDED_FRAME_BOUNDS`) to get screen
+   coords; it does not use `ClientToScreen`.
 2. **UIA hit-test in target HWND's subtree**: `ElementFromHandle`
    resolves the root, `FindAll(TreeScope_Subtree)` enumerates
-   descendants, picks the smallest-area `InvokePattern`-bearing
+   descendants, picks the smallest-area `InvokePattern`- or
+   `ExpandCollapsePattern`-bearing
    element whose `CurrentBoundingRectangle` contains the screen
-   point, calls `Invoke()`. This is the only path that lands on UWP
+   point, calls `Invoke()` (or `Expand()`). This is the only path that lands on UWP
    / WebView2 / DirectComposition surfaces.
-3. **PostMessage fallback**: if step 2 returned false (no Invokable
-   element under the pixel inside `hwnd`, or `hwnd` has no useful
-   UIA tree at all), fires `PostMessage(WM_LBUTTONDOWN/UP)` against
+3. **PostMessage fallback**: only if step 2 completed and found no
+   invokable element under the pixel inside `hwnd`, fires
+   `PostMessage(WM_LBUTTONDOWN/UP)` against
    the deepest child HWND at the screen point. Covers plain Win32
-   native controls.
+   native controls. GTK, WPF and Tk windows get a pen-injected click
+   instead. If the hit-test times out, finds the provider busy, or
+   errors (for example `ElementFromHandle` fails), the tool returns
+   `background_unavailable` and sends nothing. Chromium windows skip
+   step 2: a single left click is posted, other clicks are pen-injected.
+   A pen-injected click needs the window visible at the point; a covered
+   window returns `background_occluded`.
 
 Properties:
 
@@ -611,11 +661,16 @@ steal focus from whatever the user is doing.
 ### Right-click and multi-click
 
 `button: "right"` and `count > 1` **skip the UIA Invoke step** and
-go directly through the PostMessage path. Reason: UIA has no clean
+go directly through the PostMessage path on ordinary targets. Reason: UIA has no clean
 by-coord equivalent of `ShowContextMenu`, and `Invoke()` is single-
 fire by definition. The action result reports `route:"synthetic_events"`
-regardless of the target's UWP-ness: this is expected and
-**will not work for UWP context menus**. To open a UWP context menu,
+there even for UWP targets: this is expected and
+**will not work for UWP context menus**. Chromium, GTK, WPF and Tk
+windows get a pen-injected click instead (`route:"global_input"`). WinUI3
+windows refuse them with `background_unavailable`, except a left
+multi-click on an `element_token` whose element supports Invoke, which
+becomes repeated UIA Invokes.
+To open a UWP context menu,
 prefer `hotkey({pid, keys: ["shift", "f10"]})` against the focused
 UWP element.
 
@@ -637,8 +692,14 @@ Windows architectural quirks that matter:
    broker, which spawns the real process with a different pid. You
    end up holding a pid that's already gone. `launch_app` handles
    this transparently: it detects AUMID-looking strings and routes
-   through `IApplicationActivationManager::ActivateApplication`,
-   which returns the **real** packaged-process pid.
+   through `IApplicationActivationManager::ActivateApplication`. For an
+   app hosted by `ApplicationFrameHost.exe` it then returns the pid of
+   the `ApplicationFrameHost.exe` process that owns the app's window,
+   together with that window, so the pair works directly in
+   `get_window_state`. A packaged app that owns its own top-level window
+   comes back with its own pid and window. If a hosted app's frame does
+   not appear in time, the returned pid can be the packaged process's
+   own pid, which owns no top-level window (see the failure modes below).
 2. **UWP windows are hosted by `ApplicationFrameHost.exe`.** The
    outer top-level HWND (the one with the title bar, the one
    `EnumWindows` enumerates) is owned by `ApplicationFrameHost.exe`,
@@ -651,7 +712,7 @@ Windows architectural quirks that matter:
 3. **AUMID resolution by name**: `launch_app({name: "calc"})` will
    first try a `shell:AppsFolder` lookup, matching against
    installed-package display names. On a hit it goes through the
-   packaged-app path (real pid). Otherwise it falls back to
+   packaged-app path (same pid handling as in 1). Otherwise it falls back to
    `ShellExecuteEx`'s PATH search (which hits the stub `.exe`).
    **Prefer explicit `aumid` when you know it.**
 
@@ -682,8 +743,8 @@ content. Windows has validated trusted background browser clicks when the
 driver runs in an interactive user desktop. A daemon in Session 0 cannot
 provide representative UIA, capture, focus, or browser evidence.
 
-Ref- and coordinate-targeted browser mutations also drive the declared
-session's agent cursor. The adapter converts the live CDP page point into the
+Ref- and coordinate-targeted `browser_click`, `browser_type` and
+`browser_pointer` calls also drive the declared session's agent cursor. The adapter converts the live CDP page point into the
 bound window's DPI-aware screen coordinates, pins the overlay above that
 window, and keeps only the selected tab's session cursor visible. This visual
 feedback never moves the physical pointer or changes browser input delivery.
@@ -703,10 +764,14 @@ typed browser tools yet.
 
 ## Common failure modes (Windows-specific)
 
-- **`Session 0` daemon**: `pincer doctor`'s interactive session
-  check reports Session 0. UIA enumeration returns empty, screenshot
-  returns blank. Fix: stop the daemon, kick the autostart task with
-  `schtasks /Run /TN pincer-serve`.
+- **`Session 0`**: `pincer serve` and bare `pincer mcp` refuse to
+  start there ("Pincer requires an interactive Windows user session"),
+  and `pincer doctor`'s interactive session check reports Session 0.
+  Once the computer-history preview was admitted, bare `pincer mcp`
+  proxies to the daemon instead, and with no daemon listening it starts
+  `pincer serve` and fails with "daemon did not appear on ... within 10s".
+  Fix: start the daemon in the user's session by kicking the autostart
+  task with `schtasks /Run /TN pincer-serve`.
 - **Stale HWND** (`Invalid window handle 0x80070578`): the window
   was closed, re-created (e.g. UWP shutdown-on-idle), or moved to
   a different desktop session. Re-resolve via `list_windows`.
@@ -732,9 +797,10 @@ typed browser tools yet.
     old or no value, the result is `effect:"unverifiable"` with no escalation.
     This is common for deferred providers such as AccessKit: take a fresh
     snapshot before retrying because the value may publish only after
-    `type_text` returns and an immediate retry can duplicate text. A pixel
-    escalation is reserved for an Electron/web accessibility echo that does
-    not prove the renderer observed the write. The PostMessage fallback keeps
+    `type_text` returns and an immediate retry can duplicate text. On
+    Chromium and Electron windows, background `type_text` returns
+    `background_unavailable` even with an `element_token`; retry with
+    `delivery_mode:"foreground"`. The PostMessage fallback keeps
     its separate delivery/read-back behavior. Even when the value changes and
     contains the requested text, the result stays `effect:"unverifiable"` because
     WM_CHAR does not expose the insertion point. Take a fresh snapshot before
@@ -752,17 +818,20 @@ typed browser tools yet.
     produce the artifact and `launch_app` it (build the `.xlsx` / `.docx` and
     open it) rather than typing into the GUI.
 - **Edge / Chrome shows tab switching even though I used pid-scoped
-  hotkey**: `Ctrl+Tab` / `Ctrl+1..9` aren't pid-scopable; the
-  receiver activates. Use the windows-per-URL pattern.
+  hotkey**: a background `hotkey` to a Chromium window returns
+  `background_unavailable`, so this follows a `delivery_mode:"foreground"`
+  hotkey, which activates the browser. `Ctrl+Tab` / `Ctrl+1..9` have no
+  background route. Use the windows-per-URL pattern.
 - **`Get-StartApps` returns no AUMID for an app I see in Start
   Menu**: the app might be a Win32 desktop app, not a packaged
   app. Use `{path: "..."}` instead of `{aumid}`. (Win11 Calculator
   IS packaged; Win10 classic Notepad was not.)
 - **`launch_app` returns pid N but `list_windows({pid: N})` returns
-  empty**: UWP cold-launch race: the AppFrame HWND hasn't
-  materialized yet. Re-call `list_windows({pid: N})` after 500ms;
-  for chronic cases, key off the app name in `list_windows({})`
-  output.
+  empty**: for a packaged app hosted by `ApplicationFrameHost` this means
+  its frame did not appear in time, so N is the packaged process's own pid,
+  which owns no top-level window: re-calling `list_windows({pid: N})`
+  stays empty. Find the window by its title in `list_windows({})`
+  output, where its `app_name` is the `ApplicationFrameHost` process.
 - **Need a screenshot file**: use `get_window_state` with
   `screenshot_out_file`; the result is PNG. The removed standalone screenshot
   compatibility inputs (`format` and `quality`) are rejected by the live tool

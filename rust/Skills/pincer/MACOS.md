@@ -1,9 +1,9 @@
 # Pincer: macOS specifics
 
 This file is the macOS-specific extension to `SKILL.md`.
-The cross-platform core (snapshot invariant, CLI/MCP defaults,
-behavior matrix, canonical loop, pixel-click contract, common error
-patterns) is in `SKILL.md`. Read this in addition to `SKILL.md` when
+The cross-platform core is in `SKILL.md` (loop, rules, failure map),
+`WORKFLOW.md` (observation, pixel coordinates, verification) and
+`RUNTIME.md` (CLI and MCP ownership). Read this in addition to `SKILL.md` when
 you're driving an app on macOS.
 
 ## The no-foreground contract
@@ -31,11 +31,14 @@ frontmost state:
   regardless of whether you passed an app name, a bundle id, a
   document, a URL, or the bundle path itself. The activation
   happens even when the only intent was "start the process."
-  **Never use `open` for any app launch.** This includes launching
+  **Never use `open` to launch or hand files to the target app; use
+  `launch_app`.** This includes launching
   a just-built .app from a local build dir (e.g. `open
 build/Build/Products/Debug/MyApp.app`): resolve the
   `CFBundleIdentifier` from `Info.plist` and use `launch_app`
-  with that id. See "The narrow carve-out" below for why
+  with that id. The one exception is starting Pincer's own daemon with
+  `open -n -g -a Pincer --args serve` (see "Prerequisites: macOS").
+  See "Open \<app\>" below for why
   `launch_app` is safe even when the app internally calls
   `NSApp.activate`.
 - `osascript -e 'tell application "X" to activate'`:
@@ -66,7 +69,9 @@ build/Build/Products/Debug/MyApp.app`): resolve the
   delivered to a backgrounded pid via `hotkey`, the downstream app
   pulls focus. For an exactly bound Chromium page, use
   `browser_navigate`; otherwise use `launch_app({bundle_id, urls})`
-  to create a separately addressable window. Do not emulate navigation
+  to hand the URL to the browser. Pincer does not ask for a new window
+  (the browser picks a window or a tab), so find the one that shows it
+  with `list_windows`. Do not emulate navigation
   by writing the omnibox and pressing Return in a background window.
 - **Tab-switching shortcuts in browsers (`⌘1..⌘9`, `⌘]`, `⌘[`,
   `⌘⇧[`, `⌘⇧]`) are visibly disruptive even when delivered to a
@@ -103,11 +108,14 @@ menu bars” below.
 
 **"Open \<app\>" in user speech means launch, not activate.**
 `pincer launch_app` is the one correct path for process
-startup: it's idempotent (no-op on a running app), returns the
-pid, and has an internal `FocusRestoreGuard` that catches
-`NSApp.activate(ignoringOtherApps:)` calls the target makes during
-`application(_:open:)` and clobbers the frontmost back to what it
-was before the launch. That guard is why `launch_app` with `urls`
+startup: it returns the pid (of the running instance when the app is
+already running, unless `creates_new_application_instance` is true),
+though it still sends a running app the launch request or the `urls`;
+whether a given app then opens another window was not verified. It arms
+an internal focus-steal suppressor that sees the target activate itself
+during the launch (for example `NSApp.activate(ignoringOtherApps:)` in
+`application(_:open:)`) and re-activates the app that was frontmost
+before the launch. That suppressor is why `launch_app` with `urls`
 (e.g. `{"bundle_id": "com.colliderli.iina", "urls": ["~/video.mp4"]}`)
 is safe even for apps that normally foreground on media-load
 (Chrome, Electron, media players).
@@ -144,21 +152,28 @@ When a pincer call surprises you, diagnose pincer first:
   the old payload (both forms, `_note`, `background_input`, 2 000 nodes).
 - **Empty `tree_markdown`?** `get_window_state` returns **both** the
   AX tree and a screenshot by default: there's nothing to configure and
-  no capture mode to pick. An empty tree means the surface isn't AX (a
-  non-AX surface: Electron/Chromium/canvas), and the response carries
-  `degraded: true`, so act by **`px`** off the screenshot that's
-  already in the same response. Don't reach for `get_config` to
+  no capture mode to pick. An empty tree carries `degraded: true` and a
+  `degraded_reason`. With `ax_tree_empty` the surface isn't AX (canvas,
+  custom-drawn) or its tree was not ready yet (Electron/Chromium): re-snapshot
+  if the app just launched, otherwise act by **`px`** off the screenshot that's
+  already in the same response. With `ax_app_launching` or
+  `ax_window_unresolved`, background input (including `px`) is refused:
+  re-snapshot after the app settles, or use `delivery_mode:"foreground"`. Don't reach for `get_config` to
   "switch modes," there is no mode to switch.
-- **`has_screenshot: false`?** The window capture failed (transient
-  race against a close, or the window has no backing store yet).
-  Re-snapshot; if persistent, pick a different `window_id` via
+- **`screenshot_frame_valid: false`?** The window capture failed or its
+  frame could not be proven (transient race against a close, or the window
+  has no backing store yet): the image is omitted and `screenshot_error.code`
+  says why (`px_capture_unavailable`, `px_window_not_found` or
+  `px_frame_mismatch`). Re-snapshot; if persistent, pick a different `window_id` via
   `list_windows`.
 - **`stale_element_token` / no cached AX state?**
   Re-snapshot the exact window and use the new `element_token`. A new
   snapshot of that window invalidates older targets immediately; the refusal
   names the current snapshots so you can tell whether you already hold one.
-- **Sparse Chromium AX tree?** Retry `get_window_state` once: the
-  tree populates on second call.
+- **Sparse Chromium AX tree?** The first read of a Chromium or Electron
+  app turns on its accessibility tree and waits up to 4 s for the web
+  content; if the tree is still sparse, retry `get_window_state` once
+  before falling back to pixels.
 
 Only after those are ruled out, and only if the user's action
 genuinely needs frontmost state, fall through to the activate
@@ -182,7 +197,7 @@ response, and only switch _dispatch rung_ on a real signal:
    from that screenshot still work afterwards.
 2. **Trust the screenshot and do an element px action** when the tree
    **lies**: the action response carried `effect:"suspected_noop"`, the
-   re-snapshot came back `degraded` (empty tree), or the tree looks
+   re-snapshot came back `degraded` with `ax_tree_empty`, or the tree looks
    unchanged/unreadable / disagrees with the pixels on a surface where
    it's known to lie:
    - **Canvas-backed editors**: Monaco (VSCode, Cursor), xterm, Figma,
@@ -190,7 +205,7 @@ response, and only switch _dispatch rung_ on a real signal:
      content; a snapshot's tree can look unchanged after a successful
      edit while the pixels show it landed.
    - **Catalyst / iOS-on-Mac text views**: see "Known text-input
-     limits" above. `AXValue` can lag the rendered pixels or report the
+     limits" below. `AXValue` can lag the rendered pixels or report the
      placeholder while the field is actually populated.
 
 On these surfaces you read the result off the screenshot already in the
@@ -207,7 +222,7 @@ Rule of thumb:
   AND the first verify after it; you address by the `[N]` row's `element_token`
   and read the tree diff.
 - **element px action**: when the tree is unreadable / `suspected_noop`
-  / `degraded` / disagrees with the pixels, or for pure visual
+  / `degraded` (`ax_tree_empty`) / disagrees with the pixels, or for pure visual
   inspection (reading a chart). You address by `x,y` off the screenshot
   that's already in the snapshot response.
 
@@ -234,19 +249,30 @@ editor state.
 
 ## Prerequisites: macOS
 
-1. `pincer` is on `$PATH` (`which pincer`). If not, point the
-   user at `scripts/install-local.sh` and stop.
+1. `pincer` is on `$PATH` (`which pincer`), or `pincer-local`, the name
+   `scripts/install-local.sh` gives a source build (`which pincer-local`).
+   If neither is, point the user at `scripts/install-local.sh` and stop.
 2. Start the daemon with `open -n -g -a Pincer --args serve` (the
    recommended form: goes through LaunchServices so TCC attributes
-   the process to Pincer.app). `pincer serve &` also works;
-   the CLI auto-relaunches through `open -n -g -a Pincer` when it
-   detects a wrong-TCC context (any IDE-spawned shell: Claude Code,
-   Cursor, VS Code, Conductor). Verify with `pincer status`.
+   the process to Pincer.app). `pincer serve &` also starts one, but only
+   a binary outside Pincer.app re-runs itself as its own responsible process,
+   so TCC does not attribute it to the terminal or IDE that started it; a
+   `pincer` that resolves inside Pincer.app (as the install script's link
+   does) does not re-run itself.
+   `pincer mcp` starts the daemon with `open -n -g -a Pincer --args serve`
+   when none is listening. Verify with `pincer status`.
 3. Run `pincer permissions status --json`. This
    path is read-only: it checks Accessibility and Screen Recording but
    deliberately does not run Tahoe's prompt-capable direct-capture probe.
    Therefore `screen_recording_capturable` is `null` and
    `direct_capture_status` is `"not_checked"` until the explicit grant flow.
+   - If it prints `"status": "unknown"` with no grant booleans, no daemon
+     answered under its own TCC identity. A daemon whose permission gate
+     (on by default) still waits for both grants refuses tool calls from the
+     CLI and the default `pincer mcp` proxy with `permissions_pending`; if
+     the grants do not arrive within the gate's 10 minutes, it keeps
+     refusing until it is restarted. Stop and
+     ask the user to run `pincer permissions grant`.
    - If Accessibility is `false`, stop. AX reads and actions cannot work;
      tell the user to run `pincer permissions grant` and approve it.
    - If Screen Recording is `false`, continue only when the task can be
@@ -271,17 +297,19 @@ window has not appeared yet, bound retries of `list_windows`.
 - `launch_app({bundle_id: "com.apple.finder"})`, preferred, unambiguous.
 - `launch_app({name: "Calculator"})`, when bundle_id isn't known.
 
-`launch_app` is a **hidden-launch primitive by design**: that's the
+`launch_app` is a **background-launch primitive by design**: that's the
 entire point of pincer: agents drive apps in the background while
 the user keeps typing in their real foreground app. The target's
 window is initialized (AX tree fully populated, clickable via
-`element_token`, the pid appears in `list_apps`) but not drawn on
-screen. The driver never activates or unhides apps on its own; that
+`element_token`, the pid appears in `list_apps`) but Pincer launches it
+without activating it and, if the target comes forward anyway during the
+launch, re-activates the app that was in front; Pincer does not hide
+the app either. The driver never activates or unhides apps on its own; that
 would violate the no-foreground contract the whole driver exists to
 protect.
 
 If the user explicitly wants the window visible (usually for a demo
-or recording), they unhide it themselves: Dock click, Cmd-Tab, or
+or recording), they bring it forward themselves: Dock click, Cmd-Tab, or
 Spotlight. Do not reach for `open` / `osascript activate` as a
 shortcut to make the window visible; those paths break the backgrounded
 invariant on every call, not just the call that "needed" the
@@ -291,8 +319,9 @@ Todo app in your Dock to bring it forward") and let them do it.
 Never shell out to **any** form of `open` (including `open
 <path-to-App.app>` for a just-built binary: resolve the bundle id
 from `Info.plist` and use `launch_app` with that), `osascript 'tell
-app … to launch/open'`, or similar. Those paths activate the target,
-bypass the driver's focus-restore guard, and require a Bash
+app … to launch/open'`, or similar; starting Pincer's own daemon (see
+"Prerequisites: macOS") is the one exception. Those paths activate the target,
+bypass the driver's focus-steal suppressor, and require a Bash
 permission prompt the agent loop shouldn't be burning on app launch.
 
 ## Pixel-click dispatch (macOS)
@@ -382,8 +411,10 @@ case below). Unmodified `element_token` (AX) actions remain background-capable
 and hold the no-foreground contract without the flag.
 
 `drag` is the exception: macOS has no background drag. A window-scoped
-`drag` needs `delivery_mode:"foreground"` and `window_id`; without them it
-refuses with `background_unavailable` and sends nothing. The foreground drag
+`drag` needs `delivery_mode:"foreground"`; otherwise it refuses with
+`background_unavailable` and sends nothing. Pass `window_id`: a call with only
+`pid` uses that pid's one eligible window, or refuses with
+`ambiguous_window_target` (several) or `window_target_not_found` (none). The foreground drag
 fronts the exact window, moves the physical pointer along the path, and then
 restores the prior frontmost app. Use it only when a drag is the task, and
 expect the hardware pointer to move.
@@ -411,9 +442,11 @@ macOS-specific residuals worth knowing (the rest of the capture/dispatch/
 addressing params are a shared cross-platform contract: see
 [WORKFLOW.md](WORKFLOW.md)):
 
-- **`check_permissions.prompt` is macOS-only and public calls are
-  status-only.** Omitted `prompt` defaults to `false`; explicit `true` is
-  refused before platform dispatch in every mode. For a signed standalone
+- **`check_permissions.prompt` only means something on macOS (Linux and
+  Windows have no permission prompts), and public calls are status-only.** Omitted `prompt` defaults to `false`; explicit `true` is
+  refused before platform dispatch in every mode, except on macOS in a runtime
+  whose host owns permission UX (listed below), which accepts and ignores it.
+  For a signed standalone
   install, the human-run `pincer permissions grant` command launches a
   short-lived Pincer app instance through LaunchServices so macOS owns the
   approval UI and direct ScreenCaptureKit probe. In an in-process SDK runtime,
@@ -492,9 +525,11 @@ Electron the shim _echoes the value straight back through `AXValue`_,
 so a naive read-back "confirms" a value that isn't really there.
 
 The driver **detects Electron and refuses to trust that echo**: an
-AX-path `type_text` on an Electron app returns `effect:"unverifiable"` +
-`escalation:{target:"pixel",reason:"effect_unconfirmed"}`, **never** a
-false `effect:"confirmed"`.
+AX-path `type_text` into Electron web content returns `effect:"unverifiable"` +
+`escalation:{recommended:"px"}`, **never** a
+false `effect:"confirmed"`. A background call with an `element_token` there
+(or one whose ancestry cannot be proven native) is refused with
+`background_unavailable` before anything is typed.
 (On Catalyst the AX value reads back unreadable, so it reports
 unverified too.) Bottom line: on these surfaces **do not trust the AX
 confirm. The screenshot in the same response is the only truth.**
@@ -533,11 +568,15 @@ move is the px form of `type_text`: focus and type in one call.
 ## Navigating native menu bars (AXMenuBar)
 
 Use `invoke_menu({pid, window_id, path:[...]})` when the desired command has a
-known native application-menu path. The tool temporarily activates the exact
-target window because the on-screen macOS menu bar belongs to the frontmost
-application, resolves each immediate child from live AX state, uses only
-`AXPress`/`AXPick`-class actions, and restores the prior application afterward
-on a best-effort basis.
+known native application-menu path. With the app in the background, the tool
+resolves the whole path from the live menu bar without opening a menu, presses
+the final item through AX and never activates the app; when macOS keeps the
+item unavailable to a background app it refuses with `background_unavailable`
+(a disabled Save of a document window is the exception; see "the AXMenuBar
+rule" above). With the app already in front, it makes the
+exact target window key, resolves each immediate child from live AX state, uses
+only `AXPress`/`AXPick`-class actions, and restores the prior key window
+afterward on a best-effort basis.
 It refuses missing, duplicate, disabled, or non-actionable segments and never
 falls back to pixels.
 When a path fails after the tool already opened a menu, it cancels that menu
@@ -606,11 +645,10 @@ and unbound embedded webviews remain native surfaces. Inspect them with
 
 | Error text                                                    | Meaning                                                                                                           | Fix                                                                                                                                                                                                                                 |
 | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| macOS system-alert beep on `press_key` with no visible change | Target window is minimized; Return / Space / Tab commits don't establish real renderer focus on minimized windows | AX-click a clickable equivalent (Go button, Submit button, checkbox) instead of pressing the key; see "Keyboard commits on minimized windows" under the Browser section                                                             |
-| `Accessibility permission not granted`                        | TCC not granted                                                                                                   | Stop; tell user to grant in System Settings                                                                                                                                                                                         |
-| `Screen Recording permission not granted`                     | TCC not granted for capture                                                                                       | Screenshots and pixel actions are unavailable. If the task is AX-completable, use `get_window_state({include_screenshot:false})` and `element_token` actions; otherwise stop and ask the user to run `pincer permissions grant` |
+| macOS system-alert beep on `press_key` with no visible change | Target window is minimized; Return / Space / Tab commits don't establish real renderer focus on minimized windows | AX-click a clickable equivalent (Go button, Submit button, checkbox) instead of pressing the key; see "Act once" in WORKFLOW.md                                                             |
+| `permissions_pending: macOS Accessibility or Screen Recording permission is still pending` | The daemon's permission gate has not confirmed the Accessibility and Screen Recording grants; no action started | Stop and ask the user to run `pincer permissions grant`; if the gate already timed out, the daemon must be restarted |
 | `AX action failed: ... returned -25200` (or -25205, -25206)   | The app may have acted anyway: some AppKit controls return these after a press they performed                     | Re-read with `get_window_state` before retrying; a second press on a checkbox toggles it back. A radio button or checkbox whose AXValue settles on the pressed state is reported as performed, naming the error                     |
-| `set_value refused (file_name_needs_rename)`                  | A file's name in Finder's Get Info window (AXIdentifier `Name`): an AXValue write changes only the field          | `set_value` the full new name on the file's name cell in a Finder window that lists it (renamed through Finder in the background and read back from disk) |
+| `set_value refused (file_name_needs_rename)`                  | A file's name in Finder's Get Info window (AXIdentifier `Name`), or a file's name cell in a list outside Finder (or in Finder when the cell's file URL gives no path): an AXValue write changes only the field. Also returned, with a `cause` such as `automation_denied`, `name_taken` or `rename_unconfirmed`, when a Finder rename through its scripting interface did not complete or was not confirmed          | Follow the route the refusal names. For Get Info: `set_value` the full new name on the file's name cell in a Finder window that lists it (renamed through Finder in the background and read back from disk). For a Finder rename that did not complete or was not confirmed, read `cause` and `reason`, then re-read the folder before retrying |
 | `Background input refused (no_focused_text_input)`           | Untargeted background `type_text` while the window's focused element is not a text input; keys would drive the view (Finder type-to-select) | pass the field's `element_token`, or `x,y` to pixel-focus it first; to rename a Finder file, `set_value` its name cell |
 
 ## Example end-to-end task (macOS)
@@ -619,9 +657,11 @@ and unbound embedded webviews remain native surfaces. Inspect them with
 
 1. `launch_app({bundle_id: "com.apple.finder", urls: ["~/Downloads"]})`
    → `{pid: 844, windows: [{window_id: 6123, title: "Downloads", ...}]}`.
-   Idempotent launch; plus Finder opens a hidden window rooted at
-   `~/Downloads` via `application(_:open:)`: zero activation, no
-   focus steal. The `windows` array lets you skip a `list_windows` hop.
+   Finder normally runs already, so this returns its pid; Finder opens a
+   window rooted at `~/Downloads` (asked through
+   `selectFile:inFileViewerRootedAtPath:`). Finder may activate briefly
+   while it does, and `launch_app` then re-activates the app that was in
+   front. The `windows` array lets you skip a `list_windows` hop.
 2. `get_window_state({pid: 844, window_id: 6123})` → verify an
    `AXWindow` whose title contains "Downloads" is present with a
    populated AX subtree (sidebar, list view, files).

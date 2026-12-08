@@ -24,13 +24,20 @@ uses XSendEvent or that every toolkit accepts it. Inspect the result's public
 route and independently verify the application.
 
 These targets cannot take background input and return `background_unavailable`
-(the refusal's detail says why): Chromium and Electron windows, WebKitGTK, and
-toolkits reachable only through the focused widget. On native Wayland, raw
+(the refusal's detail says why): Chromium and Electron windows and WebKitGTK
+pointer input when the session has no focus-free virtual pointer (it needs Xorg
+with a writable `/dev/uinput` and is off on KDE Plasma X11, so KDE Plasma X11,
+XWayland and Xvfb have none),
+WebKitGTK keys always (outside the nested `cua-compositor`), and toolkits
+reachable only through the focused widget. On native Wayland, raw
 input reaches only the focused window. The default build, and so the
 installed binary, is compiled without the `portal-input` feature, so on KDE
-Plasma and GNOME it has no raw input route at all: window-targeted calls
-refuse with `foreground_unavailable` or fail with "no input backend", and
-desktop-scope pointer calls fail with "no input backend". AT-SPI actions
+Plasma and GNOME it has no raw input route at all: background window-targeted
+calls refuse with `background_unavailable`; foreground pointer calls refuse
+with `foreground_unavailable` or fail with "no input backend" before focusing
+anything; foreground keys and key-event `type_text` refuse with
+`foreground_unavailable` on KDE Plasma, and on GNOME activate the window, fail
+with a wtype error and give the focus back. Desktop-scope pointer calls fail with "no input backend". AT-SPI actions
 (element tokens, `set_value`) still work there.
 
 `delivery_mode:"foreground"` is a user-visible takeover. Never select it automatically.
@@ -87,16 +94,18 @@ payload states its frame (`coordinate_frame:"window"`, plus `frame_note` with `v
 of the pointer tools are pixels of this screenshot. Closed menus are listed
 with a `description` ("closed menu with N items…") and are not walked;
 click the menu (a real press) and read the popup by its window_id.
-`press_key` / `hotkey` that map a new top-level report it as `window_opened`
-with `window_change` evidence. A dialog another process opened for the window
+`press_key` / `hotkey` that map a new top-level say so in the result text ("the
+key opened window ...") with `window_change` evidence. A dialog another process opened for the window
 (xdg-desktop-portal-kde's file dialog for a Qt "Browse...") is listed with
 `owning_pid`, and its follow-up names that pid: the window lives in the owner's
 accessibility tree. `get_window_state` given the app's pid and such a window
 reads it as its owner and says so (`requested_pid`). A click that opens a
 window names it with its window_id, pid and title, including a dialog of
 another process (transient for the app's window) or a new window that took the
-focus during the click; a window that existed before is never called opened. Action results carry the same text as
-`summary` inside `structuredContent`, for clients that only show that.
+focus during the click; a window that existed before is never called opened. Action results carry their first text block as
+`summary` inside `structuredContent`, for clients that only show that; later
+blocks (a focus change the focus guard saw, the focused grid cell, a
+`type_text` read-back mismatch) are only in the text content.
 
 **Screenshot scale.** The window screenshot is delivered at or below 1.15
 megapixels (long edge ≤ `max_image_dimension`, 1568 by default), because
@@ -117,8 +126,9 @@ fine controls stop being readable. Measured on a 3840x2342 window: `frame_scale`
 sub-pixel for any reader, sighted or not. Check `frame_scale` in the
 `get_window_state` payload and, when a target is smaller than roughly 30px, frame
 it with `zoom` before choosing a coordinate. Zooming a 196x728 window-px region
-returned a 235x873 image (about 1.2x native), which restores a 24px icon to
-~29px. `zoom` takes screenshot pixels and the follow-up action needs
+returned a 235x873 image: the region plus up to 20% padding on each side
+(clamped at the window's edge) at native size, since `zoom` crops native pixels and only scales
+down, to at most 500 px wide. That restores a 24px icon to its native 24px. `zoom` takes screenshot pixels and the follow-up action needs
 `from_zoom: true`. It also requires a screenshot-owning snapshot from the same
 session first, and refuses with `screenshot_context_missing` otherwise, so
 `get_window_state` with a screenshot must precede the first `zoom`.
@@ -149,9 +159,9 @@ neither `_NET_WM_PID` nor `WM_CLIENT_MACHINE` is attributed to the local
 **Keys while the app's own popup is open.** A Qt combo list / completer or a
 GTK/VCL menu holds a keyboard grab that makes the X server drop keys from the
 virtual keyboard. `press_key` / `hotkey` / `type_text` / `set_value` then go
-through the core keyboard (`path: "xtest_core_grab"`, the result names the
-popup and states that the core focus and active window were verified
-unchanged), or, when another application holds the core focus, are refused
+through the core keyboard (the `press_key`, `hotkey` and `type_text` result
+text says `path=xtest_core_grab`, names the popup and states whether the core
+focus and active window were verified unchanged), or, when another application holds the core focus, are refused
 with `code: "popup_keyboard_grab"` and a hint: dismiss the popup (click
 outside it, or click one of its rows by element_token after
 `get_window_state(pid, window_id=<popup>)`) and retry. Typing an absolute path
@@ -179,16 +189,16 @@ any query when nothing has the role, filter a walk. Elements carry `description`
 (Qt keeps a button's tooltip there: `push button "" (description "Pause")`;
 `label` falls back to it). A control's `label` is never its value: a spin
 button or slider nobody names is `unlabelled: true` with its place in
-`description` (`unlabelled spin button; 3rd of 4 spin buttons in this panel`,
-in visual order). `parent_index` is the nearest indexed real ancestor.
+`description` (`unlabelled spin button; 3rd of 4 spin buttons in this window`,
+counted among the window's showing controls of that role in walk order). `parent_index` is the nearest indexed real ancestor.
 
 **Clicks inside a popup.** A popup is override-redirect, so the window manager
 never makes it the active window (KWin clears `_NET_ACTIVE_WINDOW` when asked
 to). A foreground click on a popup (`click(pid, window_id=<popup>, x, y)`, or a
 token from the popup's read) sends no activation: it checks that the popup is
-mapped and on top at the point, presses it with XTest, and reports
-`foreground.popup_target`. In both modes the result says whether the popup
-closed (`popup_closed`), which a click on an item does. Qt runs a menu item's
+mapped and on top at the point, presses it with XTest, and the result text
+says the popup took the input without activation. In both modes the result
+says whether the popup closed, which a click on an item does. Qt runs a menu item's
 accessible action without closing its menu, so a background click that ran
 one says the menu is still open; close it with `press_key` Escape.
 
@@ -196,11 +206,12 @@ one says the menu is still open; close it with `press_key` Escape.
 does: it opens the popup (a real click in the foreground, the combo box's
 accessible action in the background, so no uinput is needed), presses the row
 whose text is the value (exact text first, then ignoring case and surrounding
-space; `matched` says which) and reads the combo box back by its name, which
+space; the result text says which) and reads the combo box back by its name, which
 Qt keeps equal to the option it shows. `effect: confirmed` only when it shows
 that option. A value it does not list is refused with
-`code: "option_not_found"` and the options there are (`options`, at most 20),
-before anything opens. Another open popup of the app (a menu) is refused with
+`code: "option_not_found"` and the options there are (`options`, at most 20):
+before anything opens when Qt lists the options while the box is closed, and
+otherwise after the popup it opened is closed again. Another open popup of the app (a menu) is refused with
 `code: "other_popup_open"`. A Qt row's own accessible Toggle only marks the
 row in the popup's list and never changes the combo box, so it is not used.
 Other toolkits keep AT-SPI Selection, and without it the click-and-activate
@@ -215,9 +226,13 @@ the index in another window.
 **Alt+F4.** In background mode `hotkey` / `press_key` alt+F4 on a window
 target sends the window manager `_NET_CLOSE_WINDOW` (a virtual-keyboard
 Alt+F4 never reaches the WM's grab) and watches the window unmap for 2 s:
-`effect: confirmed` with `closed_window` when it closes, or the window the app
-opened instead (a save or confirm dialog). The request waits for the X server
-to process it before the connection closes.
+`effect: confirmed` with `window_change` evidence when it closes; when it stays
+mapped, `effect: unverifiable`, and a window the app opened instead (a save or
+confirm dialog) is named in the text and as `window_change` evidence. A
+Chromium target without a virtual pointer, a WebKitGTK target, or a GTK target
+without the virtual keyboard is refused with `background_unavailable` before
+any of this. The request waits for the X server to process it before the
+connection closes.
 
 **Password fields.** A password field reads back as mask characters, one per
 character (Qt counts UTF-16 units, so an emoji is two). `set_value` and
@@ -225,22 +240,25 @@ character (Qt counts UTF-16 units, so an emoji is two). `set_value` and
 AT-SPI role is password text) and compare lengths instead of text: the same
 number of masks as the value (or, for `type_text`, growth by the typed length)
 is a masked-length match, `effect: confirmed`; any other count is
-`unverifiable` with `readback_masked: true`, never `suspected_noop`. The result
+`unverifiable` (the result text says the field is masked and was not verified),
+never `suspected_noop`. The result
 does not repeat the value.
 
 **Grid presses.** After a click that lands on a table cell (LibreOffice Calc),
-the result appends `focus: cell D2` (`focused_cell`, evidence) read from the
-focus log, so a one-row miss is visible before you type.
+the result's text content gets a separate block `focus: cell D2` read from the
+focus log (it is not in `summary` or the structured result), so a one-row miss
+is visible before you type.
 
 **Multi-click.** `click` takes `count: 2` (double) or `count: 3` (triple, a
 line/paragraph selection in editors) as one press train with real double-click
 cadence in both delivery modes; there is no `triple_click` tool.
 
-**Typing throughput.** Key-event typing (XTest in foreground, the virtual
-keyboard in background) runs at roughly 45-60 characters per second, so a
-1,300-character script takes about 30 s: scale a client-side `type_text`
-deadline with the text length instead of using a flat one (0.04 s per
-character leaves margin over those rates). A terminal can still be echoing when the call returns; read the
+**Typing throughput.** Key-event typing waits 10 ms per character with XTest
+in the foreground and 10 ms per key press or release with the virtual keyboard
+in the background, so background typing runs at most 50 plain or 25 shifted
+characters per second and a 1,300-character script takes 26 s or more there:
+scale a client-side `type_text` deadline with the text length instead of using
+a flat one (allow at least 0.05 s per character). A terminal can still be echoing when the call returns; read the
 result again before retyping text that looks truncated.
 
 **Pointer paths.** `move_along_path` glides the real pointer, by the same
@@ -254,7 +272,7 @@ paint program, a curved drag); without it the glide only hovers, and
 `duration_ms` and `easing`; a path that leaves the screen is refused before
 any input. `scope:"desktop"` takes `get_desktop_state` pixels; window scope
 takes `pid` + `window_id` and that window's screenshot pixels, and brings the
-window to front first. The reply ends with one JSON line: segments, samples,
+window to front first. The reply is one sentence with the segments, samples,
 length, measured duration, start and end. On native Wayland the glide goes
 through the wlroots virtual pointer, or libei on GNOME and KDE in builds with
 the `portal-input` feature, and takes only `scope:"desktop"` without
@@ -270,10 +288,13 @@ takes a `region` in the pixels of the last desktop image it returned
 of the screen; its `capture_id` maps the cropped pixels back for the next
 desktop action.
 
-**Cross-application drops.** A pointer action whose point lies over another
-application's window (a drag dropped onto VLC) reports that window's title
-change and the windows its pid opened as `foreign_window` / `window_change`
-evidence; the focus guard alone only watches the target pid.
+**Cross-application drops.** A background click or drag by the virtual pointer
+(`mpx_pointer`) whose point lies over another application's window (a drag
+dropped onto VLC) reports that window's title change and the windows its pid
+opened in the result text. Such a change confirms the action and is its
+`window_change` evidence, unless a popup that appeared or a window change of
+the target came first: a result keeps one evidence item per kind. The focus
+guard alone only watches the target pid.
 
 ## Launching apps
 
@@ -350,11 +371,15 @@ reads the address out of a running desktop-session process's
 common headless cases. Two things must still be true:
 
 1. **An accessibility bus must be running** in that session, and
-   **`toolkit-accessibility` must be on**: pincer advertises a screen
-   reader at startup to flip it, but a session with no a11y bus at all
+   **`toolkit-accessibility` must be on**: pincer switches accessibility on
+   at startup to flip it (`IsEnabled` on GNOME and COSMIC, `IsEnabled` plus
+   `ScreenReaderEnabled` on other desktops, nothing on Cinnamon;
+   `PINCER_A11Y_ADVERTISE_MODE` overrides) and later puts the stored setting
+   back, but a session with no a11y bus at all
    (`/usr/libexec/at-spi-bus-launcher`) can't expose a tree. `health_report`
-   (or `pincer doctor`) probes `org.a11y.Bus` for real (not just "is there a
-   bus?"), and its hint says which of the two is missing.
+   (or `pincer doctor`) checks that `org.a11y.Bus` has an owner on the session
+   bus and that the AT-SPI registry answers, with a hint for each failure; it
+   does not check whether `toolkit-accessibility` is on.
 2. The daemon must run **as the desktop user** (so it can read that user's
    session-process environ and the `/run/user/<uid>/bus` socket). Running the
    daemon as root against a user session is the Linux analogue of the Windows
@@ -376,8 +401,8 @@ Each input rung and its stable public route:
 
 | Modality                        | `delivery_mode`           | `route`                                                              | Postcondition proof                                      |
 | ------------------------------- | ------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------- |
-| Element click (`element_token`) | `background`              | `accessibility`                                                      | Use `verify_state`; invocation alone is not confirmation |
-| **element px action (x,y)**     | `background`              | `accessibility` when AT-SPI-at-point lands, otherwise `global_input` | Use `verify_state` or multimodal reading                 |
+| Element click (`element_token`) | `background`              | `accessibility`; `global_input` when a virtual pointer clicks a focus-taking control or an on-screen menu entry; `synthetic_events` (XSendEvent) for a modified click; a pixel click at the element (`global_input`, or `synthetic_events` without a virtual pointer) when its AT-SPI action is missing or fails | Use `verify_state`; invocation alone is not confirmation |
+| **element px action (x,y)**     | `background`              | `accessibility` when AT-SPI-at-point lands, otherwise `global_input`, or `synthetic_events` without a virtual pointer | Use `verify_state` or multimodal reading                 |
 | Pixel (px) click, escalated     | `foreground`              | `global_input`                                                       | Use `verify_state` or multimodal reading                 |
 | `type_text` into editable       | `background`              | `accessibility`                                                      | `confirmed` only with `value_readback` evidence          |
 | `type_text`, non-editable focus | `background`/`foreground` | `synthetic_events` or `global_input`                                 | Use `verify_state` or multimodal reading                 |
@@ -385,7 +410,9 @@ Each input rung and its stable public route:
 **A background element px action does land on X11**: for an AX-exposing app it
 takes the focus-free AT-SPI `do_action`-at-point path (`x11_atspi`), exactly
 like the macOS/Windows background pixel click. It falls to the MPX
-virtual-pointer path (`x11_pixel`) only for non-AX surfaces, **and that path
+virtual-pointer path (`mpx_pointer`) for non-AX surfaces, for right, middle
+and double clicks, and for a focus-taking control (an entry, spin button,
+slider or table cell) under the point, **and that path
 needs a real Xorg + `/dev/uinput`**: under Xvnc / minimal containers without
 uinput, escalate to `delivery_mode:"foreground"`. The AT-SPI path only fires
 a control under the point: when the hit test finds nothing deeper than the
@@ -405,11 +432,13 @@ driver selects a backend from compositor capabilities:
 - Sway and other wlroots compositors use foreign-toplevel discovery,
   wlr-screencopy, virtual pointer, and virtual keyboard protocols.
 - A held button (`mouse_button_down`, `mouse_drag`, `mouse_button_up`) needs
-  the wlroots virtual pointer and Sway IPC, so on native Wayland it works on
-  Sway only. The target keeps focus from the press until the release, so a
+  `delivery_mode:"foreground"`, the wlroots virtual pointer and Sway IPC, so
+  on native Wayland it works on Sway only; a background press refuses with
+  `background_unavailable` on every compositor, Sway included. The target
+  keeps focus from the press until the release, so a
   drag-and-drop out of it can start; then the window that had focus before
   gets it back, unless focus moved during the hold. GNOME and KDE Plasma
-  refuse a held button with `foreground_unavailable` in every build, before
+  refuse a foreground held button with `foreground_unavailable` in every build, before
   focusing anything; `drag` does a press, move and release in one call.
 - Hyprland has separate discovery and capture adapters. Its optional plugin
   defaults to discovery-only; the opt-in input v3 source candidate has the
@@ -417,14 +446,17 @@ driver selects a backend from compositor capabilities:
 - GNOME/Mutter uses the bundled WinRects Shell helper for target geometry and
   activation. Foreground raw input goes through the portal and libei only in
   a build with the `portal-input` feature; the default build lacks it, so
-  raw input there refuses or fails with "no input backend". A window-targeted
+  raw input there refuses or fails: pointer calls with "no input backend",
+  and foreground keys and key-event `type_text` with a wtype error after the
+  helper activates the window (it then gives the focus back). A window-targeted
   click, scroll or drag in the default build refuses before the helper
   activates the window, so focus never moves.
 - KDE/KWin uses AT-SPI for discovery and actions. KWin target activation is
   always off: KWin offers no foreign-toplevel activation, and the optional
   KWin helper identifies windows but refuses every input call. So
-  window-targeted raw input never reaches a KWin window, in any build: it
-  refuses with `foreground_unavailable`, and so does `bring_to_front`. In
+  window-targeted raw input never reaches a KWin window, in any build: a
+  foreground call refuses with `foreground_unavailable`, and so does
+  `bring_to_front` (a background call gets `background_unavailable`). In
   the default build, desktop-scope pointer input fails with "no input
   backend" (KWin has no wlroots virtual pointer) and desktop-scope keys fail
   as well (KWin 6.7 offers no virtual keyboard protocol). Without the
@@ -444,14 +476,14 @@ points come from `list_windows` bounds plus window-local offsets, and
 pointer only over X11 windows.
 
 Sway recording works through the wlroots recorder path and is exercised by the
-canonical harness runner. Portal-backed GNOME recording is still an evidence
-gap. Capture and recording availability therefore depend on the compositor,
+canonical harness runner. GNOME recording does not use the portal: it encodes
+frames from the WinRects Shell helper with FFmpeg. Capture and recording availability therefore depend on the compositor,
 installed helpers, and portal grant.
 
 Standard Wayland has no general client protocol for raw input to an arbitrary
-occluded surface. Background AX actions can still deliver through AT-SPI, and
-a PX left click can deliver when hit-testing resolves to an actionable AT-SPI
-control. Other focus-bound background pointer and keyboard shapes return an
+occluded surface. Background AX actions by element token can still deliver
+through AT-SPI; a background PX click refuses with `background_unavailable`
+before the frame is read. Other focus-bound background pointer and keyboard shapes return an
 exact `background_unavailable` result. They do not report success after a
 silent drop.
 
@@ -529,9 +561,9 @@ use the equivalent non-keypad key, instead of retrying the same call.
 If a tool call surprises you on Linux:
 
 1. `health_report` (or `pincer doctor`): reports the display server (X11 /
-   Wayland), the X11 connection, and **whether `org.a11y.Bus` actually answers
-   on the session bus** (not just "is there a bus"), with a hint on
-   `DBUS_SESSION_BUS_ADDRESS` or `toolkit-accessibility`.
+   Wayland), the X11 connection, and **whether `org.a11y.Bus` has an owner on
+   the session bus and the AT-SPI registry answers** (not just "is there a
+   bus"), with a hint for each failure.
 2. Check `XDG_SESSION_TYPE`: X11 still has toolkit-specific delivery limits; `wayland`
    needs `PINCER_ENABLE_WAYLAND=1` for the native backend,
    else XWayland, which lists and drives X11 clients only.
@@ -567,7 +599,7 @@ ask the user.
 | X11/Openbox             | AT-SPI trees and actions, foreground pointer and keyboard input, window and desktop capture, and video                         | Raw background delivery remains toolkit-specific; unsupported shapes refuse                                                                                                                                    |
 | Sway/wlroots            | AT-SPI, native discovery, full-display and cropped-window screencopy, foreground input, semantic background actions, and video | Raw background pointer and keyboard input remains focus-bound                                                                                                                                                  |
 | Hyprland/Omarchy        | Experimental source candidate with separate discovery-foundation and bounded two-seat app evidence                             | Default plugin is discovery-only; raw background v3 qualification is limited to the exact native Calc/Inkscape packages and a private agent US keymap; user Caps-to-Ctrl/Super remaps do not alter agent semantics; complete native harness and release acceptance are separate gates |
-| GNOME/Mutter            | AT-SPI, WinRects geometry and activation, capture, and portal/libei foreground input in `portal-input` builds                  | The default build has no `portal-input` and so no raw input; requires the helper and portal grant; portal video parity remains open                                                                            |
+| GNOME/Mutter            | AT-SPI, WinRects geometry and activation, capture, and portal/libei foreground input in `portal-input` builds                  | The default build has no `portal-input` and so no raw input; requires the helper and portal grant; video comes from the helper's frames through FFmpeg, not the portal                                                                            |
 | KDE/KWin                | AT-SPI discovery and actions                                                                                                   | KWin activation is always off, so window-targeted raw input never reaches a window in any build; the default build has no raw input route at all                                                               |
 | Nested `cua-compositor` | Versioned direct per-surface input, native GTK 31/31, capture/scope 5/5, and partial Electron coverage                         | The complete shared matrix remains experimental; do not infer standard-Wayland support                                                                                                                         |
 

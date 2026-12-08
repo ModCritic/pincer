@@ -41,7 +41,10 @@ import {
   StartSessionInput,
 } from "pincer-driver"
 
-const driver = Pincer.create(undefined) // same process; no daemon
+// Linux and Windows: same process; no daemon. macOS: connects to the default
+// daemon socket and may launch Pincer.app with /usr/bin/open, unless you pass
+// { embedded: true, claudeCodeCompatibility: false } or set PINCER_EMBEDDED=1.
+const driver = Pincer.create(undefined)
 await driver.startSession(
   StartSessionInput.new({
     session: "demo",

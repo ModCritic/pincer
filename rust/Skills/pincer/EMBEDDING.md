@@ -30,9 +30,14 @@ _not_ do (and, in embedded mode, does not do). First, launching via
 LaunchServices (`open -a …`, `NSWorkspace.open`) makes the launched app its
 own responsible process. Second, a process can explicitly _disclaim_
 responsibility for a child (`responsibility_spawnattrs_setdisclaim`), making
-the child its own responsible process: standalone pincer does this on
-purpose so its permissions attach to a stable `io.github.modcritic.pincer` identity
-instead of whatever terminal launched it. Embedded mode turns that off.
+the child its own responsible process: a standalone `pincer serve` does this
+on purpose so its permissions do not attach to whatever terminal launched it.
+It skips the disclaim when its executable's real path, after symlinks are
+resolved, is inside Pincer.app (or a local build's PincerLocal.app). That
+covers the daemon LaunchServices starts from the app, which is already its own
+responsible process with the app's stable identity
+(`io.github.modcritic.pincer` for Pincer.app), and also a CLI symlinked into
+the bundle and run from a terminal. Embedded mode turns the disclaim off.
 
 Note this is TCC **responsibility** inheritance: it is unrelated to App
 Sandbox inheritance (`com.apple.security.inherit`). This guide assumes a
@@ -43,19 +48,30 @@ embedded mode does not address.
 ## Preferred application SDK: same-process runtime
 
 Python and TypeScript applications should normally import the packaged SDK and
-create `Pincer` directly. This path does not start an executable or open a
-socket, and TCC checks execute as the importing application:
+create `Pincer` directly. On macOS, pass `embedded: true` in TypeScript or
+`embedded=True` in Python, or set `PINCER_EMBEDDED=1` in the host's
+environment. Without one of these, and unless `claudeCodeCompatibility`
+(`claude_code_compatibility` in Python) is true, `Pincer.create()` on macOS
+first connects to the default daemon socket and, when
+`/Applications/Pincer.app` is installed, may launch it with `/usr/bin/open`;
+tools then run in that daemon instead of the importing application. Only when
+no daemon answers does it fall back to the in-process runtime, with a one-time
+warning. With one of these on macOS, and always on Linux and Windows, this
+path does not start the `pincer` executable or open a daemon socket; on macOS,
+TCC checks then execute as the importing application:
 
 ```ts
 import { Pincer } from 'pincer-driver';
 
-const driver = Pincer.create(undefined);
+const driver = Pincer.create({ embedded: true, claudeCodeCompatibility: false });
 try {
   const metadata = await driver.metadata();
   // Invoke typed driver operations here.
 } finally {
   await driver.shutdown();
-  driver.uniffiDestroy();
+  if ('uniffiDestroy' in driver && typeof driver.uniffiDestroy === 'function') {
+    driver.uniffiDestroy();
+  }
 }
 ```
 
@@ -66,9 +82,11 @@ Accessibility or Screen Recording grants, fully relaunch the host before
 creating a replacement runtime.
 
 The AppKit agent-cursor overlay is not available in an arbitrary direct
-runtime. Until a host installs a certified main-thread UI adapter, overlay
-methods return structured `facility_unavailable` results. Use the private
-worker or daemon-backed host when the visible overlay is required.
+runtime. A direct runtime created through the packaged SDKs has no certified
+AppKit main-thread host adapter, and those SDKs offer no way to install one,
+so its overlay methods always return structured `facility_unavailable`
+results. Use the private worker or daemon-backed host when the visible overlay
+is required.
 
 Use the daemon-backed host below only when the application must also provide a
 stable MCP endpoint to an external agent, coordinate external clients, or keep
@@ -102,7 +120,8 @@ Requirements on the host side:
 
 Only the exact value `PINCER_EMBEDDED=1` enables embedded mode; anything
 else is ignored (fail-safe). `--host-bundle-id` is an advisory label echoed
-in `check_permissions` output and logs: it is **not** a trust signal; trust
+in `check_permissions` output and daemon metadata, and compared by
+`health_report` and `EmbeddedPincerHost`: it is **not** a trust signal; trust
 comes from the OS responsibility chain, so there is nothing to spoof by
 setting it.
 
@@ -155,7 +174,9 @@ const embedded = new EmbeddedPincerHost(
 const connection = await embedded.start();
 const driver = Pincer.connect(connection.socketPath);
 // Application calls use driver; an agent runtime uses connection.mcp.
-driver.uniffiDestroy();
+if ('uniffiDestroy' in driver && typeof driver.uniffiDestroy === 'function') {
+  driver.uniffiDestroy();
+}
 await embedded.stop();
 embedded.uniffiDestroy();
 ```
@@ -220,7 +241,7 @@ them in its `environment` option or set them in the host process:
 | Variable                              | Meaning                                              | Default                         | Accepted range                            |
 | ------------------------------------- | ---------------------------------------------------- | ------------------------------- | ----------------------------------------- |
 | `PINCER_WINDOW_CHANGE_TIMEOUT_MS` | Longest wait for a window change after each action.  | 1000 on macOS, 800 on Linux X11 | 0 to 10000; larger values are clamped     |
-| `PINCER_WINDOW_CHANGE_POLL_MS`    | Interval between window-list reads during that wait. | 50                              | 5 to 1000, and never longer than the wait |
+| `PINCER_WINDOW_CHANGE_POLL_MS`    | Interval between window-list reads during that wait. | 25 on macOS, 50 on Linux X11    | 5 to 1000, and never longer than the wait |
 
 Unset, empty, or unparsable values, such as `-1`, `1.5`, or `100ms`, keep the
 default, so a daemon launched without these variables behaves exactly as
@@ -265,17 +286,22 @@ with `0`.
 ## Pacing synthesized keystrokes (macOS)
 
 The macOS keyboard adapter waits a fixed gap between each key down and up and
-between consecutive keys. For `type_text`, `press_key`, and `hotkey`, that gap
-is most of the call's latency. A host whose targets accept faster input can
-shorten it at trusted launch with one variable, in the same environment as the
-window-observation variables above. `EmbeddedPincerHost` admits it too:
+between consecutive keys. For a long `type_text` string sent as keystrokes
+with `delay_ms: 0`, that gap is most of the call's latency. A host whose
+targets accept faster input can shorten it at trusted launch with one
+variable, in the same environment as the window-observation variables above.
+`EmbeddedPincerHost` admits it too:
 
 | Variable                | Meaning                                         | Default | Accepted range                                        |
 | ----------------------- | ----------------------------------------------- | ------- | ----------------------------------------------------- |
 | `PINCER_KEY_GAP_MS` | Gap between synthesized key events, per event.  | 8       | 2 to 100; smaller values are raised, larger clamped   |
 
 Unset, empty, or unparsable values keep the default. No tool argument can
-change the gap. An explicit `type_text` `delay_ms` still applies on top of it.
+change the gap. When `type_text` sends keystrokes, a nonzero `delay_ms`
+(default 30) sets the pause after each typed character in place of the gap
+rather than on top of it (the desktop-scope and physical routes never pause
+there for less than the gap); the gap still separates each key down from its
+key up.
 
 - **macOS only.** Linux keeps its fixed 10 ms key delay and Windows its own
   pacing; neither reads this variable.
@@ -287,13 +313,16 @@ change the gap. An explicit `type_text` `delay_ms` still applies on top of it.
 Measured on macOS 27 with TextEdit in the background, typing a 185-character
 ASCII sentence through the PID-routed key path took about 3650 ms at the default
 and about 980 ms at `2`. All ten read-backs (five per value) matched exactly.
+The code's default `type_text` `delay_ms` of 30 makes each character about
+22 ms slower than `delay_ms: 0` at the default gap and about 28 ms slower at
+`2`, because that 30 ms pause replaces the gap after each character.
 
 ## What embedded mode changes (and what it doesn't)
 
 |                                               | Standalone                    | Embedded (`PINCER_EMBEDDED=1`)     |
 | --------------------------------------------- | ----------------------------- | -------------------------------------- |
-| Responsibility disclaim re-exec               | ON (owns its TCC identity)    | OFF (stays in the host's chain)        |
-| Tool execution process                        | `serve` daemon                | host-spawned `serve --embedded` daemon |
+| Responsibility disclaim re-exec               | ON only outside Pincer.app or PincerLocal.app | OFF (stays in the host's chain)        |
+| Tool execution process                        | `serve` daemon on macOS; the `pincer mcp` process on Linux and Windows unless `--socket` is given or the Computer History preview was admitted; the MCP process with `--direct` | host-spawned `serve --embedded` daemon; the MCP process with `pincer mcp --embedded --direct` |
 | Daemon auto-relaunch via `open -a Pincer`  | Yes, when installed           | Never (would leave the host's chain)   |
 | TCC identity                                  | `io.github.modcritic.pincer`           | the host app                           |
 | Permission prompts / startup gate             | May prompt once               | **Never prompts**                      |
@@ -315,9 +344,10 @@ would treat it as its own responsible process: your user would get a _second_ pr
 attributed to the driver binary, a second Settings entry, and capture/AX
 would fail until that second grant. That is the exact experience embedding exists
 to eliminate. Embedded mode short-circuits the disclaim re-exec
-(`responsibility.rs`) and the `open -a Pincer` daemon relaunch. MCP is
-always a proxy, so the embedded daemon remains the single process that checks
-TCC and executes tools.
+(`responsibility.rs`) and the `open -a Pincer` daemon relaunch. Without
+`--direct`, embedded `pincer mcp` is always a proxy, so the embedded daemon
+remains the single process that checks TCC and executes tools;
+`pincer mcp --embedded --direct` instead runs tools inside the MCP process.
 
 ### App + gateway architectures
 
@@ -356,10 +386,12 @@ a dialog (the `prompt` argument is ignored) and returns:
   "screen_recording": true,
   "screen_recording_capturable": null,
   "direct_capture_status": "not_checked",
+  "direct_capture_error": null,
   "source": {
     "attribution": "host",
     "host_bundle_id": "com.yourco.yourapp",
     "embedded": true,
+    "direct_runtime": false,
     "pid": 12345,
     "responsible_ppid": 12300,
     "executable": "/path/to/pincer",
@@ -440,7 +472,7 @@ func log(_ line: String) {
 let axOpts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
 let ax = AXIsProcessTrustedWithOptions(axOpts)
 let sr = CGRequestScreenCaptureAccess()
-log("host grants, accessibility: \(ax), screen recording: \(sr)")
+log("host grants: accessibility: \(ax), screen recording: \(sr)")
 // Keep going even without grants: the run registers BOTH rows in one pass
 // (the AX request above, plus, on newer macOS, where the app only appears
 // in the Screen Recording pane after a real ScreenCaptureKit attempt, the
@@ -528,7 +560,7 @@ send(["jsonrpc": "2.0", "id": nextId, "method": "initialize", "params": [
     "clientInfo": ["name": "ExampleAgentHarness", "version": "0.1"]]])
 _ = readMessage()
 send(["jsonrpc": "2.0", "method": "notifications/initialized"])
-log("embedded pincer daemon + proxy started (\(driverPath)): no driver prompt should have appeared")
+log("embedded pincer daemon + proxy started (\(driverPath)); no driver prompt should have appeared")
 
 // 4. health_report must observe this actual parent app, and
 //    check_permissions must report host attribution and matching TCC results.
@@ -663,6 +695,9 @@ Two known exceptions:
   (the installed autostart task uses `RunLevel=Highest`). The
   `pincer-uia` pipe is a reserved, default-off daemon-internal boundary;
   embedding hosts and other public clients must not launch or connect to it.
-- **Linux Wayland** (compositor-specific): capture goes through XDG desktop
-  portals, which prompt per-session at capture time and cannot be
-  pre-granted by the host. X11 has no portal gate.
+- **Linux Wayland** (compositor-specific): capture uses a compositor route
+  where one is available (Hyprland's `hyprland-toplevel-export-v1`, the opt-in
+  GNOME Shell helper, wlroots `zwlr_screencopy_manager_v1`, or
+  `ext-image-copy-capture-v1`) and falls back to the XDG desktop portal
+  Screenshot, which can ask the user for consent on first use in a session.
+  X11 has no portal gate.
