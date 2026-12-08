@@ -426,52 +426,9 @@ impl Tool for InvokeMenuTool {
             };
         }
 
-        let activation = if crate::wayland::is_wayland() {
-            let result = tokio::task::spawn_blocking(move || {
-                crate::wayland::activate_window_for_input_target(window_id, Some(pid))
-            })
-            .await;
-            match result {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => {
-                    return menu_refusal(format!(
-                        "invoke_menu: target window could not be activated: {error}"
-                    ))
-                }
-                Err(error) => {
-                    return menu_refusal(format!("invoke_menu: activation task failed: {error}"))
-                }
-            }
-        } else {
-            match tokio::task::spawn_blocking(move || {
-                crate::input::x11_activate_window_persistent(window_id)
-            })
-            .await
-            {
-                Ok(Ok(prior)) => Some(prior),
-                Ok(Err(error)) => {
-                    return menu_refusal(format!(
-                        "invoke_menu: target window could not be activated: {error}"
-                    ))
-                }
-                Err(error) => {
-                    return menu_refusal(format!("invoke_menu: activation task failed: {error}"))
-                }
-            }
-        };
-
-        let outcome = tokio::task::spawn_blocking(move || {
-            let result = crate::atspi::native::invoke_menu_path_in(pid, window_id, &path);
-            if let Some(Some(prior_window)) = activation {
-                let _ = crate::input::x11_activate_window_persistent(prior_window);
-            }
-            result
-        })
-        .await;
-
-        match outcome {
-            Ok(Ok(invoked)) => invoke_menu_result(
-                "delivery_mode=foreground",
+        let foreground_result = |invoked: crate::atspi::native::MenuInvoked, route: &str| {
+            invoke_menu_result(
+                route,
                 &invoked.cleanup,
                 invoked.unacknowledged,
                 pid,
@@ -491,7 +448,86 @@ impl Tool for InvokeMenuTool {
                 })
                 .build()
                 .expect("invoke_menu record is valid"),
-            ),
+            )
+        };
+
+        // Native Wayland has no background route: every call activates the
+        // exact target for the walk, then gives focus back to the window
+        // that had it, as window-targeted input does (see
+        // `with_target_activated`).
+        if crate::wayland::is_wayland() {
+            let outcome = tokio::task::spawn_blocking(move || {
+                // The walk's result is kept out of the guard's: the guard
+                // drops a finished body's value when the prior focus cannot
+                // be restored, and the menu command has run by then.
+                let mut walked = None;
+                let focus = crate::wayland::with_target_activated(pid, window_id, || {
+                    walked = Some(crate::atspi::native::invoke_menu_path_in(
+                        pid, window_id, &path,
+                    ));
+                    Ok(())
+                });
+                (walked, focus.err())
+            })
+            .await;
+            let (walked, focus_error) = match outcome {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    return menu_refusal(format!("invoke_menu: blocking task failed: {error}"))
+                }
+            };
+            let not_restored = |error: anyhow::Error| {
+                format!("; the window that had focus before could not be focused again: {error}")
+            };
+            return match walked {
+                None => menu_refusal(format!(
+                    "invoke_menu: target window could not be activated: {}",
+                    focus_error.map_or_else(
+                        || "no compositor adapter ran the menu walk".to_owned(),
+                        |error| error.to_string()
+                    )
+                )),
+                Some(Err(error)) => menu_refusal(format!(
+                    "invoke_menu: {error}{}",
+                    focus_error.map(not_restored).unwrap_or_default()
+                )),
+                Some(Ok(invoked)) => foreground_result(
+                    invoked,
+                    &format!(
+                        "delivery_mode=foreground{}",
+                        focus_error.map(not_restored).unwrap_or_default()
+                    ),
+                ),
+            };
+        }
+
+        let prior = match tokio::task::spawn_blocking(move || {
+            crate::input::x11_activate_window_persistent(window_id)
+        })
+        .await
+        {
+            Ok(Ok(prior)) => prior,
+            Ok(Err(error)) => {
+                return menu_refusal(format!(
+                    "invoke_menu: target window could not be activated: {error}"
+                ))
+            }
+            Err(error) => {
+                return menu_refusal(format!("invoke_menu: activation task failed: {error}"))
+            }
+        };
+
+        let outcome = tokio::task::spawn_blocking(move || {
+            let result = crate::atspi::native::invoke_menu_path_in(pid, window_id, &path);
+            if let Some(prior_window) = prior {
+                let _ = crate::input::x11_activate_window_persistent(prior_window);
+            }
+            result
+        })
+        .await;
+
+        match outcome {
+            Ok(Ok(invoked)) => foreground_result(invoked, "delivery_mode=foreground"),
             Ok(Err(error)) => menu_refusal(format!("invoke_menu: {error}")),
             Err(error) => menu_refusal(format!("invoke_menu: blocking task failed: {error}")),
         }

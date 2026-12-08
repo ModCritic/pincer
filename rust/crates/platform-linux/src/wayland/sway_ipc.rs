@@ -115,9 +115,19 @@ fn parse_tree(bytes: &[u8]) -> Option<Vec<Window>> {
     Some(windows)
 }
 
-pub fn list_windows() -> Option<Vec<Window>> {
+/// `swaymsg`, or `None` outside a Sway session (no `SWAYSOCK`). A unit test
+/// can put a fake in its place on its own thread ([`fake::install`]).
+fn swaymsg() -> Option<Command> {
+    #[cfg(test)]
+    if let Some(command) = fake::command() {
+        return Some(command);
+    }
     std::env::var_os("SWAYSOCK")?;
-    let output = Command::new("swaymsg")
+    Some(Command::new("swaymsg"))
+}
+
+pub fn list_windows() -> Option<Vec<Window>> {
+    let output = swaymsg()?
         .args(["-r", "-t", "get_tree"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -170,8 +180,11 @@ pub fn window_for_app_id(app_id: &str) -> Option<Window> {
 }
 
 fn focus_container(id: u64) -> bool {
+    let Some(mut command) = swaymsg() else {
+        return false;
+    };
     let selector = format!("[con_id={id}]");
-    Command::new("swaymsg")
+    command
         .args([selector.as_str(), "focus"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -268,6 +281,46 @@ pub fn window_origin_for_pid(pid: u32) -> Option<(i32, i32)> {
 pub fn window_origin_for_title(title: &str) -> Option<(i32, i32)> {
     let window = window_for_title(title)?;
     Some((window.x, window.y))
+}
+
+/// A stand-in for `swaymsg` on one test thread, so the focus and restore
+/// code runs against a scripted tree with no Sway and no process-wide
+/// environment change. Each call runs the fake's argv with the real
+/// arguments appended.
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::cell::RefCell;
+    use std::ffi::OsString;
+    use std::process::Command;
+
+    thread_local! {
+        static ARGV: RefCell<Option<Vec<OsString>>> = const { RefCell::new(None) };
+    }
+
+    /// Removes the fake from its thread when dropped.
+    pub(crate) struct Installed(());
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            ARGV.with(|argv| argv.borrow_mut().take());
+        }
+    }
+
+    pub(crate) fn install(argv: Vec<OsString>) -> Installed {
+        assert!(!argv.is_empty(), "a fake swaymsg needs a program");
+        ARGV.with(|slot| *slot.borrow_mut() = Some(argv));
+        Installed(())
+    }
+
+    pub(super) fn command() -> Option<Command> {
+        ARGV.with(|argv| {
+            let argv = argv.borrow();
+            let (program, args) = argv.as_ref()?.split_first()?;
+            let mut command = Command::new(program);
+            command.args(args);
+            Some(command)
+        })
+    }
 }
 
 #[cfg(test)]

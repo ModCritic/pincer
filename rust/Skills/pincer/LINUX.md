@@ -340,11 +340,18 @@ by pid avoids the unpacking.
 ## Native application menus
 
 Use `invoke_menu({pid, window_id, path:[...]})` for a known GTK/Qt application
-menu command. It activates the exact target only for the duration of the
-operation, resolves each labelled AT-SPI menu descendant again after the prior
-menu expands, and refuses missing, duplicate, disabled, or non-actionable
-segments. It works through AT-SPI on both X11 and Wayland and never falls back
-to coordinates. Verify the command's semantic effect from fresh state; the
+menu command. On X11 it runs in the background by default and activates
+nothing; `delivery_mode: "foreground"` activates the target for the menu walk,
+then activates the window that had focus before. Native Wayland has no
+background route: on Sway and GNOME every call focuses the exact target for
+the walk, then gives focus back to the window that had it (GNOME refuses
+when no window has focus, since there is none to give back). KWin and
+compositors with no trusted adapter refuse with `foreground_unavailable`
+before focusing anything, and on Hyprland it works only while the target
+already has focus. It resolves each labelled AT-SPI menu descendant again
+after the prior menu expands, and refuses missing, duplicate, disabled, or
+non-actionable segments. It works through AT-SPI and never falls back to
+coordinates. Verify the command's semantic effect from fresh state; the
 native `do_action` acknowledgement alone is not task completion. Qt runs the
 final item without closing the menus on the way (they would keep a keyboard
 grab), so `invoke_menu` then closes the menu it opened with the menu-bar

@@ -1671,9 +1671,9 @@ fn open_vptr_session_in(
 /// its foreign-toplevel activation request, GNOME through the bundled
 /// compositor helper, and the nested compositor by `pid`, whose control
 /// protocol resolves the one mapped toplevel that process owns. Other
-/// compositors refuse. Input does not come here: it goes through
-/// [`with_target_foreground`], which also checks the pid and restores the
-/// prior focus.
+/// compositors refuse. Input and `invoke_menu` do not come here: they go
+/// through [`with_target_foreground`] and [`with_target_activated`], which
+/// also check the pid and restore the prior focus.
 pub fn activate_window_for_input_target(
     window_id: u64,
     target_pid: Option<u32>,
@@ -1775,6 +1775,29 @@ pub fn with_target_foreground<T>(
         "foreground_unavailable: no trusted Wayland compositor adapter can confirm exact \
          target window {window_id} for pid {pid}; no input was sent"
     )
+}
+
+/// Run an AT-SPI operation that needs its window active, `invoke_menu`'s
+/// menu walk, then give focus back. Sway and GNOME go through
+/// [`with_target_foreground`]: the exact pid and window are checked, the
+/// prior focus is recorded, and it is restored after `body`. KWin and
+/// compositors with no trusted adapter refuse there before anything is
+/// focused; GNOME also refuses when no window has focus. Hyprland can only
+/// confirm a target that already has focus, so nothing moves and nothing is
+/// owed. The nested cua-compositor focuses by pid, as
+/// [`activate_window_for_input_target`] does; Pincer's client for its
+/// control socket has no command that reads which window had focus, so
+/// nothing is restored there.
+pub fn with_target_activated<T>(
+    pid: u32,
+    window_id: u64,
+    body: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    if hyprland::is_session() || is_inject_mode() {
+        activate_window_for_input_target(window_id, Some(pid))?;
+        return body();
+    }
+    with_target_foreground(pid, window_id, body)
 }
 
 /// The focus a held button owes back: `prior` had focus before the press
@@ -4239,6 +4262,86 @@ mod tests {
         // the focused target, like its other chords.
         let setup = include_str!("../browser_setup_ui.rs");
         assert!(!setup.contains("crate::wayland::hotkey("));
+    }
+
+    /// invoke_menu on native Wayland walks the menu inside
+    /// `with_target_activated`, which gives focus back to the window that
+    /// had it. It used to activate through `activate_window_for_input_target`
+    /// (bring_to_front's route), which restores nothing, so the target kept
+    /// focus after every call.
+    #[test]
+    fn native_wayland_invoke_menu_gives_focus_back() {
+        let body = item_source(
+            include_str!("../tools/impl_/window_ops.rs"),
+            "impl Tool for InvokeMenuTool {",
+        );
+        assert!(body.contains("crate::wayland::with_target_activated(pid, window_id, ||"));
+        assert!(!body.contains("activate_window_for_input_target"));
+    }
+
+    /// The `swaymsg` stand-in for [`an_activated_sway_target_gets_focus_back`]:
+    /// container 5 ("Target", pid 4242) and container 6 ("Other", pid 4343),
+    /// the focused id in `$1/focused`, and every focus command appended to
+    /// `$1/log`.
+    const FAKE_SWAYMSG: &str = r#"
+d=$1; shift
+case "$*" in
+  "-r -t get_tree")
+    f=$(cat "$d/focused"); t=false; o=false
+    [ "$f" = 5 ] && t=true
+    [ "$f" = 6 ] && o=true
+    printf '{"id":1,"nodes":[{"id":5,"name":"Target","pid":4242,"focused":%s},{"id":6,"name":"Other","pid":4343,"focused":%s}]}' $t $o ;;
+  "[con_id="*"] focus")
+    id=${1#"[con_id="}; id=${id%"]"}
+    echo "$id" > "$d/focused"; echo "focus $id" >> "$d/log" ;;
+  *) exit 1 ;;
+esac
+"#;
+
+    /// On Sway, `with_target_activated` (invoke_menu's guard) focuses the
+    /// exact container for the body, then focuses the container that had
+    /// focus before. A container owned by another pid is refused before
+    /// anything is focused, and the body never runs.
+    #[test]
+    fn an_activated_sway_target_gets_focus_back() {
+        assert!(
+            !hyprland::is_session() && !is_inject_mode(),
+            "run without HYPRLAND_INSTANCE_SIGNATURE and CUA_INJECT_SOCKET"
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = |name: &str| dir.path().join(name);
+        let read = |name: &str| std::fs::read_to_string(state(name)).expect("fake state");
+        std::fs::write(state("focused"), "6\n").unwrap();
+        std::fs::write(state("log"), "").unwrap();
+        let _fake = sway_ipc::fake::install(
+            ["sh", "-c", FAKE_SWAYMSG, "swaymsg"]
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .chain([dir.path().as_os_str().to_owned()])
+                .collect(),
+        );
+
+        let during = with_target_activated(4242, 5, || {
+            Ok(sway_ipc::window_for_id(5).map(|window| window.focused))
+        })
+        .expect("container 5 is pid 4242's");
+        assert_eq!(during, Some(true), "the body runs with the target focused");
+        assert_eq!(read("log"), "focus 5\nfocus 6\n");
+        assert_eq!(read("focused").trim(), "6", "the prior container has focus again");
+
+        std::fs::write(state("log"), "").unwrap();
+        let mut ran = false;
+        let error = with_target_activated(4343, 5, || {
+            ran = true;
+            Ok(())
+        })
+        .expect_err("container 5 is not pid 4343's");
+        assert!(!ran, "the body must not run for a refused target");
+        assert!(
+            error.to_string().starts_with("foreground_unavailable"),
+            "{error}"
+        );
+        assert_eq!(read("log"), "", "nothing was focused");
     }
 
     /// XWayland mode on a Wayland session lists X11 clients only: the note
