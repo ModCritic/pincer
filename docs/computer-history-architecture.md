@@ -52,10 +52,10 @@ value of giving agents bounded prior-run context without weakening user privacy.
 1. Ship an experimental desktop Preview 0 behind both a daemon admission flag and explicit persistent user opt-in.
 2. Reuse the canonical tool-dispatch and action-outcome seams. Do not build a second action runtime.
 3. Encrypt every Preview 0 history record at rest with a namespace key protected by macOS Keychain, Windows Credential Manager, or Linux Secret Service and per-chunk derived keys. Store records as the Pincer History Profile: a CBOR Sequence of per-record COSE_Encrypt0 objects containing CloudEvents JSON. There is no plaintext fallback.
-4. Keep history event data local and separate from product telemetry. Existing fixed-enum CLI command counters may report that a history command ran, but never include history fields, identifiers, results, counts, paths, or content.
+4. Keep history event data local and separate from product telemetry. This fork removed product telemetry (every `pincer telemetry` subcommand only reports the removal), so no CLI command counter reports that a history command ran.
 5. Never block or fail a computer action because history is slow or unavailable.
 6. Keep the event, storage, and permission contracts platform-neutral and keep native adapters thin.
-7. Expose exactly two read-only agent operations in Preview 0: `history_status` (`history.status`) and `history_query` (`history.query`). Route both through the existing Pincer risk, permission, policy, and capability-manifest evaluator, and audit successful reads inside encrypted history.
+7. Expose exactly two read-only agent operations in Preview 0: `history_status` (`history.status`) and `history_query` (`history.query`). Route both through the existing Pincer risk, permission, policy, and capability-manifest evaluator, and audit successful reads inside encrypted history. Preview 0 audits each `history_query` call and each local `history list` or `history show` read that returns at least one event; auditing of `history_status` calls and of reads that return no events is not built yet.
 8. Add mutation/export operations, optional sensitive-metadata scopes, process isolation, an NVIDIA OpenShell policy adapter, model summarization, and additional platforms only after independent privacy and compatibility review.
 
 ## Goals
@@ -99,7 +99,7 @@ The implementation must extend current source-of-truth contracts:
 
 - [`pincer-core/src/tool.rs`](../rust/crates/pincer-core/src/tool.rs) is the canonical dispatch chokepoint. It joins the resolved tool name, sanitized arguments, timing, dispatch, and resulting action record.
 - [`pincer-core/src/action_record.rs`](../rust/crates/pincer-core/src/action_record.rs) provides `ActionExecutionRecord::stable_projection()`, the validated source for fixed effect, route, delivery, evidence-kind, and escalation-kind fields.
-- [`pincer-core/src/session.rs`](../rust/crates/pincer-core/src/session.rs) owns session lifecycle. Its current `SessionObserver` is a single `OnceLock` registration already used by telemetry; history must not try to register a competing observer.
+- [`pincer-core/src/session.rs`](../rust/crates/pincer-core/src/session.rs) owns session lifecycle. Its `SessionObserver` is a single `OnceLock` registration. Telemetry used it until this fork removed telemetry; now only a unit test registers an observer. History does not register one.
 - [`pincer-core/src/server.rs`](../rust/crates/pincer-core/src/server.rs) exposes a deliberately content-free `ToolCompletionObservation`. It is useful for fixed classifications but is not, by itself, a complete history event.
 - [`pincer-core/src/recording.rs`](../rust/crates/pincer-core/src/recording.rs) demonstrates begin/finish hooks around dispatch and argument sanitization. History may reuse that hook shape but never its screenshot-bearing storage or consent model.
 - The `platform-macos`, `platform-windows`, and `platform-linux` history adapters
@@ -157,9 +157,9 @@ flowchart LR
 flowchart LR
     A[Canonical tool dispatch] --> O[Validated action outcome]
     O --> R[Fixed-field redactor]
-    M[Per-action platform app identity] --> R
-    R -->|nonblocking try_send| Q[Bounded queue]
+    R -->|nonblocking try_send\nrecord plus target pid and window id| Q[Bounded queue]
     Q --> W[Single history writer]
+    M[Per-action platform app identity\nresolved by the writer] --> W
     K[Native credential store\nnamespace root key] --> W
     W --> S[CBOR Sequence\nCOSE-encrypted CloudEvents]
 
@@ -216,12 +216,12 @@ flowchart TB
 
 Preview 0 records:
 
-- history enable, disable, pause, resume, flush, quota, recovery, and delete events;
+- history enable, disable, pause, resume, flush, and delete control events (quota and recovery states appear only in status health, not as events);
 - Pincer session start and end events;
-- the start and completion of Pincer-mediated, state-changing computer actions;
+- the start and completion of the Pincer-mediated computer actions that return an action result: the pointer and keyboard tools, `set_value`, `set_window_frame`, `invoke_menu`, `browser_click`, `browser_pointer`, and `browser_type` (other state-changing tools, such as `launch_app`, `kill_app`, `bring_to_front`, `clipboard_write`, and `browser_navigate`, are not recorded);
 - fixed action outcome fields derived from the validated action record;
-- per-action fixed-field application identity available during target resolution;
-- writer health and dropped-event counts.
+- per-action fixed-field application identity, which the writer thread resolves from the target pid (and window id) after it takes the record off the queue;
+- an `events_dropped` health record with the dropped-event count, enqueued by the capture hook; other writer health appears only in status.
 
 Preview 0 does not record:
 
@@ -240,10 +240,10 @@ flowchart LR
     P -->|authorized read only| D
     A[Canonical tool dispatch] --> H[History hook]
     O[Validated action outcome] --> H
-    M[Per-action platform app context] --> H
     H --> R[Fixed-field redactor]
     R -->|try_send| Q[Bounded queue]
     Q --> W[History writer]
+    M[Per-action platform app context] --> W
     W --> S[CBOR Sequence of\nCOSE-encrypted CloudEvents]
     S --> U
     S -->|bounded decrypted metadata| D
@@ -256,10 +256,10 @@ flowchart LR
 
 Two independent gates are required:
 
-1. `pincer serve --experimental-history` admits the preview capability for that daemon generation. Without it, history mutation commands are unavailable.
-2. `pincer history enable` records explicit user consent and persists `history_enabled: true` in the namespace-specific driver configuration.
+1. `pincer serve --experimental-history` admits the preview capability for that daemon generation. `pincer serve` also admits it without the flag when the history root's `admission.json` records `history_preview_admitted: true` (see below). Without either, history mutation commands are unavailable.
+2. `pincer history enable` records explicit user consent and persists `enabled: true` in `state.json` in the history root.
 
-Admission alone never starts capture. Opt-in alone cannot bypass a daemon that was started without the experimental admission flag.
+Admission alone never starts capture. Opt-in alone cannot bypass a daemon that was started without admission (neither the flag nor the persisted admission preference).
 
 For the standard installed product, the CLI owns the admission transition so
 the flag is not lost when the daemon is relaunched. If `history enable` reaches
@@ -267,29 +267,41 @@ a healthy installed daemon that is not admitted, the CLI:
 
 1. records a namespace-specific, non-secret `history_preview_admitted` preference as the user's explicit request to enter the preview;
 2. asks the current daemon to stop cleanly;
-3. relaunches the same verified installed product through LaunchAgent, the
-   Windows scheduled task, the Linux systemd user unit, or an exact detached
-   installed binary, with `serve --experimental-history`;
-4. verifies that the replacement daemon reports the expected namespace,
-   installed source, version, and admitted state, plus the macOS signing
-   identity where applicable; and
-5. invokes the normal atomic enable operation only after that verification succeeds.
+3. relaunches the same verified installed product with
+   `serve --experimental-history`: on Linux and Windows as a detached process
+   of the current verified executable, and on macOS through
+   `/usr/bin/open -n -g -a <App> --args serve ...`. It does not restart a
+   managed Linux systemd user unit, Windows scheduled task, or LaunchAgent;
+4. checks that the replacement daemon is protocol-compatible (contract,
+   tools-list schema, capability, and MCP protocol versions). The CLI does not
+   yet compare the replacement daemon's namespace, version, or signing
+   identity itself. Instead, the new daemon verifies its own installed path,
+   and on macOS its signature, when it starts with admission, and exits if
+   that check fails; and
+5. invokes the normal atomic enable operation, which fails with
+   `history_preview_not_admitted` if admission did not take effect.
+
+On macOS, a local-development install is not relaunched: the CLI prints the
+`serve --experimental-history` restart command and exits.
 
 The standard auto-launch path consults `history_preview_admitted` and supplies
-the admission flag on later daemon starts. An absent, false, malformed, or
+the admission flag on later daemon starts. `pincer serve` also reads the
+preference itself at startup, so once it is true, a plain `pincer serve` (for
+example from a systemd user unit or scheduled task) is admitted without the
+flag. An absent, false, malformed, or
 unsupported preference never supplies the flag. A manually staged binary that
 is not the exact installed product is never allowed to perform lifecycle
 control. Disabling capture leaves preview admission intact but sets
-`history_enabled: false`, so a later enable does not require another relaunch.
+`enabled: false`, so a later enable does not require another relaunch.
 Admission still cannot capture anything without the separate enabled state.
 Purge removes both states.
 
-If stop, relaunch, or replacement-daemon verification fails, the CLI restores the previous admission preference, leaves `history_enabled: false`, and makes a best-effort attempt to restore the prior daemon mode. It reports a fixed lifecycle error rather than silently switching installations or treating admission as successful.
+If stopping the existing daemon fails, the CLI sets the admission preference to false and exits without a relaunch. If relaunch or replacement-daemon verification fails, the CLI restores the previous admission preference, leaves `enabled` unchanged, and makes a best-effort attempt to restore the prior daemon mode. It reports an error that includes the underlying error text rather than silently switching installations or treating admission as successful.
 
 Enablement is atomic with respect to capture state: the daemon creates or opens
 the namespace-specific native credential, initializes the encrypted control
 stream, completes an authenticated write/read self-test, and only then persists
-`history_enabled: true`. A failure may leave an authenticated encrypted chunk
+`enabled: true`. A failure may leave an authenticated encrypted chunk
 for diagnosis, but it never persists enabled state or writes plaintext history.
 
 `history enable` must print:
@@ -303,6 +315,15 @@ for diagnosis, but it never persists enabled state or writes plaintext history.
 - the retention period and disk quota;
 - the commands to pause, disable, inspect, and delete history;
 - whether the CLI completed an installed-daemon relaunch or a manual daemon restart is still required.
+
+Preview 0 prints only part of this: "Computer History preview enabled.", a
+one-line summary of the stored fields (not the exact allowlist) and a one-line
+list of what is never stored, the
+encryption and key store, the retention period and quota, the control
+commands, and a note to reconnect agent sessions that were already connected.
+It does not yet say that the feature is experimental, that capture refuses to
+start without the native credential store or encrypted storage, or whether a
+relaunch happened. With `--json` it prints only the status JSON.
 
 ### Standards profile
 
@@ -338,7 +359,7 @@ Every Preview 0 record is a CloudEvents 1.0 JSON event inside the encrypted COSE
     "sequence": 42,
     "platform": "macos",
     "process_model": "in_daemon",
-    "capability": "computer.pointer.click",
+    "capability": "input.pointer.click",
     "caller_category": "pincer_runtime",
     "payload": {
       "kind": "action_completed",
@@ -352,7 +373,7 @@ Every Preview 0 record is a CloudEvents 1.0 JSON event inside the encrypted COSE
 }
 ```
 
-The sample values are synthetic. The `source` contains only a namespace-local opaque store identifier. Preview 0 does not persist transport ids, policy documents, raw authorization errors, or caller-provided labels.
+The sample values are synthetic. The `source` contains only an opaque stream identifier, which is new each time the daemon starts, so one store holds events from many sources. Preview 0 does not persist transport ids, policy documents, raw authorization errors, or caller-provided labels.
 
 Session identifiers are deterministic only within one history namespace. The writer derives a dedicated session-id key from the namespace key with HKDF-SHA-256 and stores the first 128 bits of HMAC-SHA-256 over the effective session identifier. This prevents unkeyed offline guessing from the stored value and lets explicit and implicit runtime sessions be grouped without persisting their labels. Action, event, stream, and chunk identifiers use independent random inputs and are not derived from the session identifier.
 
@@ -367,7 +388,7 @@ Readers must reject unknown `dataschema` identifiers and unknown fields they can
 | `pincer.history.action_started.v0` | opaque action/session ids, one fixed capability, optional bounded application identity |
 | `pincer.history.action_completed.v0` | the same opaque ids/capability/application plus fixed effect, route, delivery, delivered count, evidence kinds, and escalation kind |
 | `pincer.history.access.v0` | fixed caller operation (`agent_query` or `local_cli`) and returned-event count |
-| `pincer.history.health.v0` | fixed health category and count; reserved for writer-emitted health summaries |
+| `pincer.history.health.v0` | fixed health category and count; Preview 0 writes only `events_dropped`, enqueued by the capture hook |
 
 Delete-all closes the writer and writes no plaintext or encrypted tombstone after destroying the namespace key. Its fixed outcome is returned only to the local CLI.
 
@@ -410,16 +431,18 @@ There is no debug mode that widens this table. Debugging may increase logs for f
 The history hook is constructed at the canonical dispatch boundary beside the existing recording begin/finish flow:
 
 1. After tool resolution and authorization, derive only the stable capability and fixed caller category.
-2. Inspect only an optional numeric PID for bounded application resolution, then discard argument values. History never serializes the raw argument object.
-3. Derive fixed-field platform application identity from already-available
-   process/window context without adding a continuous observer or persisting a
-   title or executable path.
+2. Inspect only the optional numeric `pid` and `window_id` for bounded application resolution and the `session` label for the keyed session id (stored only as an HMAC), then discard argument values. History never serializes the raw argument object.
+3. Queue only the target `pid` and `window_id` with the record. The writer
+   thread later resolves fixed-field platform application identity from a
+   fresh process lookup (and, on X11, a window lookup; on Windows, the window
+   id resolves UWP apps hosted by `ApplicationFrameHost.exe`) without adding a
+   continuous observer or persisting a title or executable path.
 4. Allocate an `action_id` and enqueue `action_started` with non-blocking `try_send`.
 5. Execute the tool normally.
 6. Validate the resulting `ActionExecutionRecord` and transform its stable projection through a second history-specific fixed-field allowlist. Free-form `detail` fields are discarded.
 7. Enqueue `action_completed` using the same `action_id`.
 
-The history capture hook is internal. Separately, Preview 0 registers `history_status` and `history_query` only on an admitted history-enabled host. Their distinct `history.status` and `history.query` capabilities are evaluated by the existing authorization and capability-manifest path before invocation. The hook does not use or replace the host-facing SDK activity observer, and it does not register a second value in the current single `SessionObserver` slot.
+The history capture hook is internal. Separately, Preview 0 registers `history_status` and `history_query` on every admitted daemon, whether or not capture is enabled. Their distinct `history.status` and `history.query` capabilities are evaluated by the existing authorization and capability-manifest path before invocation. The hook does not use or replace the host-facing SDK activity observer, and it does not register a second value in the current single `SessionObserver` slot.
 
 ### Backpressure and action isolation
 
@@ -428,7 +451,7 @@ The history capture hook is internal. Separately, Preview 0 registers `history_s
 - When the queue is full or unavailable, the current history event is dropped and an atomic counter is incremented.
 - The status surface exposes the accumulated drop count. When the live queue next accepts a record after drops, the dispatch hook attempts to enqueue one fixed health record whose category is `events_dropped` before later action records; failure to enqueue that health record leaves the pending count for a later attempt.
 - History initialization, serialization, rotation, sync, quota, and deletion errors never change the computer-action result.
-- A panic in history code must be contained at the hook/writer boundary and must not unwind through dispatch.
+- A panic in history code must be contained at the hook/writer boundary and must not unwind through dispatch. Only the writer side is built: the writer runs on its own thread, so a writer panic stays there. The capture hook runs inline in dispatch, and panic containment for it is not built yet.
 - Repeated identical lifecycle/control events may be coalesced, but action records are never deduplicated.
 
 ### Pause, disable, shutdown, and crash behavior
@@ -436,8 +459,8 @@ The history capture hook is internal. Separately, Preview 0 registers `history_s
 - `pause` stops admission of new action-start records.
 - An action admitted before the pause completes its matching action-completed record when possible.
 - `resume` creates a new control record and admits subsequent actions.
-- `disable` pauses capture, drains the bounded queue up to a short fixed deadline, flushes, closes the writer, and persists `history_enabled: false`.
-- Daemon shutdown performs the same bounded drain. It must not hang daemon exit.
+- `disable` stops capture, persists `enabled: false`, appends and flushes a disable control record, and closes the writer, which first writes the records still in the queue. It must drain only up to a short fixed deadline; that is not built yet: the daemon waits up to 5 seconds for the flush and for the writer's shutdown acknowledgment, then joins the writer thread with no further time limit.
+- Daemon shutdown makes no explicit history call. The same drain runs when the history manager is dropped; whether that happens before the process exits was not verified. It must not hang daemon exit.
 - At startup, the writer validates every prior CBOR Sequence and authenticated COSE item before creating a new chunk. Preview 0 fails closed on an incomplete or corrupt tail and never appends to that stream. Authenticated partial-tail recovery is a later compatible hardening step; the v1 framing preserves that option without changing valid records.
 - A missing start/completion pair is valid evidence of a crash or dropped event and must not be silently synthesized.
 
@@ -479,7 +502,7 @@ Chunk filenames use random store-local identifiers that are not the session or a
 
 ### Key-provider boundary
 
-`pincer-core` depends on a narrow `KeyProvider` contract: create or load a random device-local key, load one exact opaque key reference into zeroizing memory, and destroy that exact reference. Every operation takes an explicit release or local-development namespace. The contract never exposes a platform credential-store path, account name, raw operating-system error, export operation, or plaintext fallback. Its key epoch and per-chunk key reference fields allow later rotation without changing the v1 file framing.
+`pincer-core` depends on a narrow `KeyProvider` contract: create or load a random device-local key, load the key for one exact key reference into zeroizing memory, and destroy that exact reference. The key reference is not opaque: it is the credential's service name, `io.github.modcritic.pincer.<namespace>.computer-history.v1`, and it appears in plaintext in every chunk header. Every operation takes an explicit release or local-development namespace. The contract never exposes a platform credential-store path, account name, raw operating-system error, export operation, or plaintext fallback. Its key epoch and per-chunk key reference fields allow later rotation without changing the v1 file framing.
 
 Preview 0 implements this contract with macOS Keychain, Windows Credential
 Manager, and Linux Secret Service. Each provider creates a random 256-bit key,
@@ -514,18 +537,18 @@ Encryption is a Preview 0 requirement:
 - Release and local-development builds use different native credential service
   namespaces and cannot unwrap each other's history.
 - Decrypted key material lives only in zeroizing memory owned by the writer/query path; it is never logged, serialized, included in diagnostics, or returned over daemon protocols.
-- Chunk keys are derived from the namespace key with HKDF-SHA-256. The random 128-bit chunk identifier is the salt. The info value contains `pincer/history-profile/v1/chunk-key`, the opaque stream identifier, and the key epoch. This separates keys across chunks, streams, epochs, and profile versions.
-- Each `.cborseq` file is an RFC 8742 CBOR Sequence. Its first item is a deterministic, definite-length CBOR header containing only the profile version, COSE algorithm identifier, key epoch, opaque key reference, opaque stream and chunk identifiers, and bounded format metadata. The exact encoded header bytes become external authenticated data for every record in that file.
+- Chunk keys are derived from the namespace key with HKDF-SHA-256. The 128-bit chunk identifier (the first 128 bits of SHA-256 over a random UUID v4, which carries 122 random bits) is the salt. The info value contains `pincer/history-profile/v1/chunk-key`, the opaque stream identifier, and the key epoch. This separates keys across chunks, streams, epochs, and profile versions.
+- Each `.cborseq` file is an RFC 8742 CBOR Sequence. Its first item is a deterministic, definite-length CBOR header containing only the profile version, COSE algorithm identifier, key epoch, key reference (the credential service name above), opaque stream and chunk identifiers, and bounded format metadata. The exact encoded header bytes become external authenticated data for every record in that file.
 - Every later sequence item is a tagged COSE_Encrypt0 object whose ciphertext contains exactly one CloudEvents JSON event. The COSE protected header contains only the standard algorithm identifier. The unprotected header contains only the standard 96-bit IV parameter. The exact encoded file header is external authenticated data. Neither COSE header contains a history payload field.
 - Preview 0 uses RFC 9053 algorithm 24, ChaCha20/Poly1305 with a 256-bit key, 128-bit authentication tag, and 96-bit nonce.
 - The chunk-local record sequence starts at zero. The 96-bit nonce is `random_32_bit_chunk_prefix || uint64_be(record_sequence)`. The per-chunk derived key, random prefix, and strictly increasing record sequence make each `(key, nonce)` pair unique. Writers must rotate the chunk before sequence exhaustion. The encrypted CloudEvent's `data.sequence` is stream ordering and is distinct from this chunk-local nonce counter.
 - A chunk is appendable only by the writer instance that created it. Every writer initialization, including daemon start and in-process reinitialization after a contained writer failure, seals prior chunks as read-only and creates a new random chunk identifier, derived chunk key, and nonce counter. This prevents reuse if a crash or contained failure loses the last previously used counter value before it becomes durable.
 - Before reading the next stream sequence or creating a chunk, a writer takes an exclusive operating-system file lease on `writer.lock` and holds it for the writer lifetime. A competing daemon fails closed before writing. Exact duplicate `(source,id)` events from an older store are ignored during bounded reads; distinct duplicate sequence numbers remain corruption evidence.
-- The COSE protected header, IV, and file header's external authenticated data bind the algorithm, profile version, key epoch, opaque key/stream/chunk references, nonce prefix, and record position to the ciphertext.
+- The COSE protected header, IV, and file header's external authenticated data bind the algorithm, profile version, key epoch, key reference, opaque stream/chunk references, nonce prefix, and record position to the ciphertext.
 - COSE headers and the file header are authenticated but visible. They may contain only the generic format fields listed above. The CloudEvents envelope, event type, timestamp, application identity, session/action identifiers, authorization context, and payload remain encrypted.
 - Total bytes read are bounded by the configured quota before decoding. Header, schema, nonce, sequence, and fixed-string validation then fail closed before any event is returned.
 - Query snapshots are serialized with the writer. Producer hooks remain nonblocking and may drop events while the snapshot holds the writer handle lock; fixed health accounting reports those drops.
-- On recovery, the reader accepts only the deterministic header followed by a contiguous sequence of authenticated COSE items. For the item at zero-based position `N`, it requires the IV suffix to equal `uint64_be(N)` and the prefix to equal the file header. A missing, duplicated, reordered, mismatched, incomplete, or unauthenticated item marks the chunk corrupt. Preview 0 does not auto-repair or append past that evidence.
+- On recovery, the reader accepts only the deterministic header followed by a contiguous sequence of authenticated COSE items. Writers emit only the CDDL header; the reader also accepts a legacy header whose nonce prefix is an array of four integers, which is authenticated with its original encoded bytes. For the item at zero-based position `N`, it requires the IV suffix to equal `uint64_be(N)` and the prefix to equal the file header. A missing, duplicated, reordered, mismatched, incomplete, or unauthenticated item marks the chunk corrupt. Preview 0 does not auto-repair or append past that evidence.
 
 Control and action records use the same namespace root-key epoch and profile; each chunk receives a distinct HKDF-derived key. There is no environment variable, command-line option, debug mode, or recovery path that permits plaintext history.
 
@@ -538,6 +561,9 @@ Preview 0 storage requirements:
 
 - the storage root and `chunks` directory use user-only `0700` permissions;
 - files use user-only `0600` permissions;
+- on Windows, these user-only permissions are not built yet: the code sets no
+  explicit ACL on the directories and files, so they get the ACL Windows
+  applies by default;
 - the writer appends complete COSE records and syncs periodically without performing encryption or sync on the dispatch thread;
 - every writer instance starts a new chunk and never appends to a chunk created by an earlier instance;
 - every writer generation creates a new chunk and treats all prior chunks as read-only;
@@ -593,7 +619,7 @@ sequenceDiagram
     P-->>R: allow or deny
     R->>H: bounded decrypt and schema validation
     H-->>R: metadata-only events
-    R->>H: encrypted access-audit event
+    R->>H: encrypted access-audit event (only when events are returned)
     R-->>A: bounded events enter agent context
 ```
 
@@ -842,7 +868,7 @@ The normalized event envelope is shared from Preview 0, but platform support is 
 | Capability | macOS | Windows | Linux/X11 | Linux/Wayland |
 |---|---|---|---|---|
 | Pincer-mediated action history | Preview 0 | Preview 0 | Preview 0 | Preview 0 |
-| App identity | bundle ID | executable identity | `WM_CLASS`, then process identity | compositor `app_id`, then process identity |
+| App identity | bundle ID | executable identity | `WM_CLASS`, then process identity | process name only with the native Wayland backend (`PINCER_ENABLE_WAYLAND`); otherwise as on X11 |
 | Ambient focus history | later | later | later | compositor-dependent |
 | Window title opt-in | Preview 1 or later | later | later | partial/compositor-dependent |
 | Browser URL/domain opt-in | later | later | later | later |
@@ -880,7 +906,7 @@ purge tests must exercise these rules against packaged applications before a
 platform qualifies.
 
 - Preview 0 uses Pincer History Profile `v1` and event data schema `urn:pincer:schema:history-event:v0`; both are explicitly experimental.
-- Additive fields may be introduced within v0 only when old readers safely ignore them.
+- Any added field requires a new event schema identifier, because v0 readers reject unknown fields.
 - Removing, reinterpreting, or making an optional field required creates a new schema version.
 - Changing CBOR sequence structure, COSE message type, algorithm, nonce construction, header meaning, key derivation, or event media type creates a new profile version. An algorithm or key rotation within the existing profile uses a new key epoch only when every reader can select it without ambiguity.
 - No supported Preview 0 format is plaintext. Development-only plaintext prototypes are never imported automatically; the preview must identify and refuse them, and an explicit cleanup path must remove them before capture can start.
@@ -907,7 +933,7 @@ platform qualifies.
 History and product telemetry are separate systems:
 
 - no history event, field, identifier, result, count, path, title, URL, query, summary, or content is copied into telemetry;
-- the existing CLI telemetry classifier may emit only a closed command name and closed history operation such as `enable`, `status`, or `delete`;
+- this fork removed product telemetry, so no CLI telemetry classifier reports history commands or operations;
 - telemetry enablement does not enable history;
 - history enablement does not change telemetry payloads;
 - telemetry identifiers are never written into history;
@@ -921,7 +947,7 @@ History and product telemetry are separate systems:
 - The NVIDIA OpenShell bridge exposes only operation-specific, authenticated
   requests and bounded redacted responses. It never forwards raw chunks or keys.
 - Only the optional model broker may perform network I/O, after explicit scoped authorization.
-- Local HTTP and local sockets still count as network/IPC egress for this policy.
+- Local HTTP counts as network egress for this policy. The local IPC that Preview 0 history code needs is allowed, including the native credential-store calls (on Linux, the Secret Service over the D-Bus session bus), the X server connection that the X11 application-identity lookup uses, and the daemon's local control socket.
 
 ## Alternatives considered
 
@@ -935,7 +961,7 @@ Rejected as the internal persistence seam. It is host-facing and per-runtime. Th
 
 ### Register history as the session observer
 
-Rejected for Preview 0 because the current registration is single-owner and already used by telemetry. A future multi-observer registry may be useful independently, but history does not require it to ship.
+Rejected for Preview 0 because the registration is single-owner and telemetry used it when this was decided; this fork has since removed telemetry, and only a unit test registers an observer now. A future multi-observer registry may be useful independently, but history does not require it to ship.
 
 ### Start with continuous desktop accessibility observers
 
@@ -1008,7 +1034,8 @@ Deferred. Bounded authenticated-record scanning is sufficient while the experime
   behavior.
 - Authenticate local control callers by their exact installed executable and
   preserve the managed Windows task or Linux systemd user service across
-  history relaunches.
+  history relaunches. (Preserving the managed task or service is not built yet:
+  the enable relaunch starts a detached process.)
 - Exercise installed enable, recorded native action, encrypted query hydration,
   disable-preservation, and exact-namespace purge through each native desktop
   harness.
