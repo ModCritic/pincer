@@ -371,20 +371,40 @@ fn finder_rename_result(
             "renamed_to": new_path.display().to_string(),
         }))
         .with_action_record(rename_record()),
-        Ok(Err(refusal)) => ToolResult::error(format!(
-            "set_value refused ({FILE_NAME_NEEDS_RENAME}): renaming \"{old_name}\" through \
-             Finder did not complete ({}: {}). The file keeps its name; nothing else was sent.",
-            refusal.code, refusal.reason
-        ))
-        .with_structured(serde_json::json!({
-            "code": FILE_NAME_NEEDS_RENAME,
-            "effect": "refused",
-            "path": "apple_events",
-            "pid": pid,
-            "window_id": window_id,
-            "reason": refusal.reason,
-            "cause": refusal.code,
-        })),
+        Ok(Err(refusal)) => {
+            // Only these causes stop the rename before Finder could act on it,
+            // so only they prove the file kept its name.
+            let (status, outcome) = match refusal.code {
+                "invalid_file_name" | "name_taken" | "automation_denied" => (
+                    "did not complete",
+                    "The file keeps its name; nothing else was sent.",
+                ),
+                "rename_unconfirmed" => (
+                    "was not confirmed",
+                    "The file may already have the new name: re-read the folder before \
+                     retrying. Nothing else was sent.",
+                ),
+                _ => (
+                    "did not complete",
+                    "Depending on the reason, Finder may have renamed the file: re-read the \
+                     folder before retrying. Nothing else was sent.",
+                ),
+            };
+            ToolResult::error(format!(
+                "set_value refused ({FILE_NAME_NEEDS_RENAME}): renaming \"{old_name}\" through \
+                 Finder {status} ({}: {}). {outcome}",
+                refusal.code, refusal.reason
+            ))
+            .with_structured(serde_json::json!({
+                "code": FILE_NAME_NEEDS_RENAME,
+                "effect": "refused",
+                "path": "apple_events",
+                "pid": pid,
+                "window_id": window_id,
+                "reason": refusal.reason,
+                "cause": refusal.code,
+            }))
+        }
         Err(error) => ToolResult::error(format!("set_value rename task failed: {error}")),
     }
 }

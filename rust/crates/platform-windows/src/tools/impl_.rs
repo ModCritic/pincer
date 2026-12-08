@@ -2021,7 +2021,8 @@ fn should_restore_foreground_after_launch(shape: LaunchTargetShape) -> bool {
 }
 
 /// Async polling restore of the prior foreground window, used by
-/// `LaunchAppTool` to mirror the macOS `FocusRestoreGuard` for the legacy
+/// `LaunchAppTool` to mirror the macOS launch focus-steal suppressor
+/// (`focus_steal::FocusStealPreventer`) for the legacy
 /// `ShellExecuteExW` launch path. The UWP/AUMID branch has its own
 /// synchronous restoration in `launch_uwp::restore_foreground_best_effort`
 /// and is NOT routed through here.
@@ -2190,26 +2191,36 @@ impl Tool for LaunchAppTool {
             // string looks like an AUMID (App User Model ID — contains
             // `!`, e.g. `Microsoft.WindowsNotepad_8wekyb3d8bbwe!App`) we
             // route through `IApplicationActivationManager` so packaged
-            // (Microsoft Store / UWP / MSIX) apps return the real
-            // process pid instead of a stub-redirect pid.
-            description: "Launch a Windows app hidden — the driver never brings the target to \
-                the foreground, the target's window is launched with SW_SHOWNOACTIVATE so it \
-                does not steal focus from whatever is currently frontmost.\n\n\
+            // (Microsoft Store / UWP / MSIX) apps return a live pid (the
+            // ApplicationFrameHost.exe pid for a hosted UWP app whose frame
+            // appears) instead of a stub-redirect pid.
+            description: "Launch a Windows app in the background. A desktop app's window is \
+                launched with SW_SHOWNOACTIVATE so it does not steal focus from whatever is \
+                currently frontmost. A packaged app is activated through \
+                `IApplicationActivationManager`, which can bring it to the foreground; the \
+                driver then restores the previous foreground window (best effort).\n\n\
                 Provide either `bundle_id` / `name` / `aumid` (resolved as below) or `path` \
                 (full path to an executable). If both `name` and `path` are given, `path` wins. \
                 `urls` opens each URL in the default browser without activating it.\n\n\
                 Routing order: explicit `aumid` (or a `bundle_id` containing `!`) activates the \
-                packaged app via `IApplicationActivationManager::ActivateApplication`, returning \
-                the real packaged-process pid — required on Win11 for built-in apps like \
+                packaged app via `IApplicationActivationManager::ActivateApplication` instead \
+                of a stub pid. This is required on Win11 for built-in apps like \
                 Notepad, Calculator, and Paint, which now ship as Microsoft Store packages \
-                where the legacy .exe in System32 is a ~7 KB stub that exits immediately. A \
+                where the legacy .exe in System32 is a ~7 KB stub that exits immediately. For \
+                an app hosted by ApplicationFrameHost.exe, the returned pid and window are the \
+                ApplicationFrameHost ones that get_window_state takes; a packaged app that owns \
+                its own window returns its own pid. A \
                 plain `name` first attempts a `shell:AppsFolder` lookup; packaged matches use \
                 the activation manager while desktop registrations are launched through their \
                 shell parsing path. A miss falls back to ShellExecuteEx's PATH search.\n\n\
                 Returns the launched app's pid, name, active flag, AND a `windows` array — \
                 same per-window shape `list_windows` returns. When the launch settles but no \
-                window has materialized yet (transient; rare), `windows` comes back empty — \
-                call `list_windows(pid)` explicitly a moment later. `bundle_id` in the \
+                window has materialized yet, `windows` comes back empty. For a desktop app \
+                this is transient: call `list_windows(pid)` a moment later. For an app hosted \
+                by ApplicationFrameHost.exe it means the frame did not appear in time; the \
+                returned pid can then be the packaged process's own, which owns no top-level \
+                window, so `list_windows(pid)` stays empty: call `list_windows` without a pid \
+                and match the window title. `bundle_id` in the \
                 response is set to the AUMID actually used for packaged-app launches and \
                 `null` for ShellExecuteEx launches.\n\n\
                 Windows-only field: `path` (Swift uses `bundle_id` since macOS apps resolve via \
@@ -2231,7 +2242,7 @@ impl Tool for LaunchAppTool {
                 "creates_new_application_instance":{"type":"boolean","description":"Accepted for parity; no-op on Windows (ShellExecuteEx always creates a new process)."},
                 "start_minimized":{"type":"boolean","description":"When true, launch the app's window minimized to the taskbar instead of restored-but-not-activated. Use this when the agent wants to drive the app entirely in the background; the user's previously-frontmost window (e.g. terminal) stays visually on top. Desktop launches hold the foreground lock through startup and use SW_SHOWMINNOACTIVE; packaged-app activation remains broker-controlled and receives a best-effort SW_SHOWMINNOACTIVE post-pass. UIA / background dispatch still work on a minimized window; only the get_window_state screenshot and `delivery_mode:\"foreground\"` need it restored."}
             },"additionalProperties":false}),
-            read_only: false, destructive: false, idempotent: true, open_world: true,
+            read_only: false, destructive: false, idempotent: false, open_world: true,
         })
     }
 
@@ -2297,8 +2308,9 @@ impl Tool for LaunchAppTool {
 
         // Capture the foreground window BEFORE any launch path runs so the
         // post-spawn polling restore (below) has a target HWND to flip back
-        // to. Mirrors the macOS `FocusRestoreGuard` behavior. Best-effort —
-        // see `restore_foreground_polling_best_effort` for the actual
+        // to. Mirrors the macOS launch focus-steal suppressor
+        // (`FocusStealPreventer`). Best-effort; see
+        // `restore_foreground_polling_best_effort` for the actual
         // restoration semantics.
         //
         // The UWP/AUMID path already restores foreground synchronously
@@ -3499,7 +3511,8 @@ impl Tool for ClickTool {
         // the SendInput rung (delivery_mode:"foreground" pixel tap, and the
         // window-less desktop-scope click above) can hold them; the background
         // UIA-Invoke / PostMessage rungs have no keyboard state to carry them, so
-        // a modifier passed to a background click is necessarily ignored there.
+        // a background click that passes a modifier is refused below with
+        // background_unavailable and nothing is clicked.
         let modifiers: Vec<String> = args.str_array("modifier");
         let delivery = DeliveryMode::from_args(&args);
         if !modifiers.is_empty() && delivery != DeliveryMode::Foreground {
@@ -5873,39 +5886,28 @@ impl Tool for HotkeyTool {
             };
         }
 
-        // Non-XAML target. Three routing decisions:
-        //   1. PostMessage WM_KEYDOWN/UP — no foreground swap, no focus
-        //      theft. Modifier state is encoded in the LPARAM bits, not
-        //      in GetKeyState, so apps that read modifier state directly
-        //      from the message (Chromium's `Browser::HandleKeyboardEvent`,
-        //      Chromium renderer's input handler, every web app) see
-        //      Ctrl+X correctly. Apps that consult `GetKeyState` via
+        // Non-XAML target (XAML / UWP hosts took the UIA accelerator path
+        // above). Two transports:
+        //   1. PostMessage WM_KEYDOWN/UP (`post_key`, to the focused child
+        //      window): no foreground swap, no focus theft. It does not
+        //      update GetKeyState, so apps that consult it via
         //      `TranslateAccelerator` (LibreOffice, FAR, classic Notepad)
-        //      DON'T fire the accelerator — the modifier looks unset to
-        //      them.
-        //   2. SendInput synthesized hotkey — pushes events onto the
-        //      *system input queue*. Updates GetKeyState system-wide, so
-        //      TranslateAccelerator-based apps see Ctrl+S as a real
-        //      accelerator. Trade-off: brief foreground swap so SendInput
-        //      lands on the right HWND. **This is the only path that
-        //      violates the no-foreground contract** — we minimise its
-        //      use to apps that genuinely require it.
+        //      don't fire the accelerator: the modifier looks unset to them.
+        //   2. SendInput (`send_key_synthesized_after_focus`): pushes events
+        //      onto the system input queue, which updates GetKeyState, after
+        //      activating the target. Used only for an explicit
+        //      delivery_mode:"foreground".
         //
         // Routing:
-        //   - No modifiers → PostMessage (no accelerator concern).
-        //   - Modifiers + Chromium-family target → PostMessage. Chromium
-        //     processes accelerators in `Browser::HandleKeyboardEvent`,
-        //     which reads modifier state from the WM_KEYDOWN LPARAM
-        //     directly (not via GetKeyState). Every Chromium browser
-        //     (Chrome/Edge/Brave/Arc/Vivaldi) AND every Electron app
-        //     (Slack/VS Code/Discord/Teams/Notion) detects as Chromium
-        //     via `is_chromium_target_window` and gets the no-foreground
-        //     path.
-        //   - Modifiers + non-Chromium Win32 → SendInput (the
-        //     TranslateAccelerator path). The foreground swap stays.
+        //   - Background: refused with background_unavailable when the px
+        //     form focused by pixel, or when `would_be_silently_dropped`
+        //     flags the target for this event kind (Chromium/Electron for
+        //     any key, WebView2 hosts for combos, VCL, Tk, and WPF windows
+        //     that are not foreground). Otherwise PostMessage.
+        //   - Foreground: SendInput, whatever the target.
         let has_modifiers = !mods.is_empty();
-        // delivery_mode:"background" — refuse if PostMessage of the key combo
-        // would be silently dropped on this target (Chromium with modifiers).
+        // delivery_mode:"background": refuse if posted keys would be
+        // silently dropped on this target (see the routing note above).
         let event_kind = if has_modifiers {
             EventKind::KeyCombo
         } else {
@@ -5914,10 +5916,11 @@ impl Tool for HotkeyTool {
         if delivery == DeliveryMode::Background
             && (px_focus || crate::input::delivery::would_be_silently_dropped(hwnd, event_kind))
         {
-            // macOS-aligned: a `background` hotkey never fronts. This combo would
-            // be silently dropped (VCL/classic-Win32 TranslateAccelerator, or
-            // Chromium key-combos) and only a foreground/focus grab lands it —
-            // which background must not do. Surface background_unavailable; the
+            // macOS-aligned: a `background` hotkey never fronts. A px-form call
+            // is always refused here; otherwise these keys would be silently
+            // dropped (VCL TranslateAccelerator, Chromium, Tk, WPF out of
+            // foreground) and only a foreground/focus grab lands them, which
+            // background must not do. Surface background_unavailable; the
             // agent escalates to delivery_mode:"foreground".
             return crate::input::delivery::background_unavailable_error(hwnd, event_kind);
         }
@@ -6670,16 +6673,20 @@ impl Tool for ScrollTool {
 // `GetWindowStateTool` — that's where the actual screenshot machinery
 // lives now.
 
-/// Chromium/Electron windows silently drop `PostMessage` mouse events — their
-/// input thread only honors SendInput-origin events (#1623). `ClickTool`
-/// auto-routes Chromium targets through SendInput, but `DoubleClickTool` /
-/// `RightClickTool` did not, so element/pixel gestures on Electron apps
-/// (Obsidian, VS Code, Slack, …) reached `post_click_screen` and no-op'd
-/// silently. This mirrors that short-circuit for those tools (#1984): when
-/// `hwnd` is a Chromium window, deliver `count` clicks of `button` at screen
-/// `(sx, sy)` via SendInput with async foreground restore and return
-/// `Some(result)`. Returns `None` for non-Chromium targets so the caller
-/// proceeds to its normal PostMessage path.
+/// Added for #1984 so `DoubleClickTool` / `RightClickTool` gestures on
+/// Chromium/Electron windows would not reach `post_click_screen`. When `hwnd`
+/// is a Chromium window, sends `count` clicks of `button` at screen `(sx, sy)`
+/// through `send_click_synthesized` (SendInput after a brief no-activate
+/// z-order raise and cursor move, both restored), starts the async foreground
+/// restore, and returns `Some(result)`. Returns `None` for other targets so the
+/// caller proceeds to its PostMessage path.
+///
+/// Its four call sites cannot run it for a Chromium window: each is reached
+/// only in background mode after the `would_be_silently_dropped(MouseClick)`
+/// injection branch, which returns for every Chromium window, and foreground
+/// mode returns earlier. Chromium double and right clicks in those tools go
+/// through pen injection (background) or `send_click_synthesized_active_mods`
+/// (foreground), as in `ClickTool`.
 async fn chromium_click_short_circuit(
     hwnd: u64,
     sx: i32,
@@ -7054,7 +7061,7 @@ impl Tool for DoubleClickTool {
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
-            // Chromium/Electron silently drops PostMessage clicks (#1984) — route via SendInput.
+            // Chromium/Electron drop PostMessage clicks (#1984); this never fires for them, see chromium_click_short_circuit.
             if let Some(r) =
                 chromium_click_short_circuit(hwnd, cx, cy, 2, "left", pid, "double-click").await
             {
@@ -7176,7 +7183,7 @@ impl Tool for DoubleClickTool {
                 };
             }
             let (xi, yi) = (px as i32, py as i32);
-            // Chromium/Electron silently drops PostMessage clicks (#1984) — route via SendInput.
+            // Chromium/Electron drop PostMessage clicks (#1984); this never fires for them, see chromium_click_short_circuit.
             if let Some(r) =
                 chromium_click_short_circuit(hwnd, sx_i, sy_i, 2, "left", pid, "double-click").await
             {
@@ -7415,7 +7422,7 @@ impl Tool for RightClickTool {
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
-            // Chromium/Electron silently drops PostMessage clicks (#1984) — route via SendInput.
+            // Chromium/Electron drop PostMessage clicks (#1984); this never fires for them, see chromium_click_short_circuit.
             if let Some(r) =
                 chromium_click_short_circuit(hwnd, cx, cy, 1, "right", pid, "right-click").await
             {
@@ -7534,7 +7541,7 @@ impl Tool for RightClickTool {
                 };
             }
             let (xi, yi) = (px as i32, py as i32);
-            // Chromium/Electron silently drops PostMessage clicks (#1984) — route via SendInput.
+            // Chromium/Electron drop PostMessage clicks (#1984); this never fires for them, see chromium_click_short_circuit.
             if let Some(r) =
                 chromium_click_short_circuit(hwnd, sx_i, sy_i, 1, "right", pid, "right-click").await
             {

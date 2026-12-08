@@ -127,11 +127,14 @@ pub fn server_is_xwayland() -> bool {
     })
 }
 
-/// Why whole-screen capture fails on rootless XWayland, for tool replies.
-pub const ROOTLESS_XWAYLAND_CAPTURE: &str = "whole-screen capture is unavailable in XWayland \
-     mode: this XWayland server runs rootless, so its root window has no pixels (GetImage \
-     answers BadMatch). Capture one window with get_window_state, or run the driver with \
-     PINCER_ENABLE_WAYLAND=1 to capture the desktop through the portal";
+/// Why whole-screen capture fails on rootless XWayland, for tool replies and
+/// the recording video's `last_error`.
+pub const ROOTLESS_XWAYLAND_CAPTURE: &str = "whole-screen capture is unavailable from this X \
+     server: it is a rootless XWayland, so its root window has no pixels (GetImage answers \
+     BadMatch) and x11grab would record black video. Capture one window with get_window_state. \
+     With PINCER_ENABLE_WAYLAND=1, desktop screenshots use the GNOME Shell helper, compositor \
+     screencopy or the portal, and video uses the GNOME Shell helper or wf-recorder, not the \
+     portal";
 
 /// True when `DISPLAY` is a rootless XWayland: [`server_is_xwayland`], and a
 /// one-pixel `GetImage` of the root fails. KWin's XWayland answers BadMatch

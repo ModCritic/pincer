@@ -257,9 +257,10 @@ fn permission_source(
     // The trustworthy, non-spoofable signal is the executable path: a caller
     // can't run from inside the code-signed `Pincer.app` bundle without
     // controlling that install. The disclaim env var is caller-controlled, so
-    // it is treated only as a corroborating signal that explains why a
-    // bundle-resident daemon has `ppid != 1` (it re-exec'd itself with
-    // responsibility disclaim, so launchd is no longer its parent). On its own
+    // it is treated only as a corroborating signal beside the bundle path.
+    // `reexec_disclaimed_if_needed` in the `pincer` crate never re-execs an
+    // executable inside the bundle, so a bundle-resident daemon has the var
+    // only if it inherited it from its environment. On its own
     // — outside the bundle — the env var must NOT grant daemon attribution, or
     // a caller could pre-set it and spoof the TCC source. Fail closed to
     // "caller" whenever the bundle signal is absent.

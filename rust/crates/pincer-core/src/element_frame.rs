@@ -1,11 +1,15 @@
 //! `get_window_state` element rectangles in the two coordinate spaces a
 //! caller uses.
 //!
-//! `frame` is the element's rectangle in screen coordinates on every platform
-//! (the space of `scope:"desktop"` actions). `screenshot_frame` is the same
+//! `frame` is the element's rectangle in screen coordinates.
+//! `scope:"desktop"` actions take `get_desktop_state` pixels, the same space
+//! except on macOS (there `frame` is in logical points, which differ from
+//! pixels on a Retina display) and after the session's last
+//! `get_desktop_state` was capped with `max_image_dimension` (see
+//! `desktop_capture_scale`). `screenshot_frame` is the same
 //! rectangle in pixels of the window screenshot returned by the same response
-//! — the space of window-local pointer `x`/`y` — so a caller that grounds on
-//! the screenshot can click an element's centre without knowing the window
+//! (the space of window-local pointer `x`/`y`), so a caller that grounds on
+//! the screenshot can click an element's center without knowing the window
 //! origin or the screenshot's downsizing. Each backend supplies the window
 //! origin and the delivered-pixels-per-screen-unit scale of its own capture;
 //! the arithmetic is shared here.

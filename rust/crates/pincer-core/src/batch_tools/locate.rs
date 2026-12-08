@@ -563,9 +563,10 @@ pub(crate) struct Locator<'a> {
     deadline: Instant,
     /// When the batch ends with a default `observe`, the `max_elements` of
     /// that read: the first lookup of each window also makes one plain
-    /// read with that budget, which `since:"latest"` remembers, so the end
-    /// observation is a diff of what the batch changed rather than a full
-    /// read of a window the caller never read.
+    /// read with that budget, which `since:"latest"` remembers, unless a
+    /// read of that view is still remembered or a step already acted there,
+    /// so the end observation is a diff of what the batch changed rather
+    /// than a full read of a window nobody read with that view.
     baseline_max_elements: Option<u64>,
     baselined: std::sync::Mutex<std::collections::HashSet<(i64, u64)>>,
     /// Snapshot ids of the baseline reads this batch took itself, so the end
@@ -854,9 +855,9 @@ impl<'a> Locator<'a> {
                 && !self
                     .baselines_closed
                     .load(std::sync::atomic::Ordering::Relaxed);
-            // The caller's own last read of the window is the baseline the
-            // `observe` description promises; a read here is only for a
-            // window the caller never read with this view. It used to be
+            // The window's most recent read with this view, by any caller, is
+            // the baseline the `observe` description promises; a read here is
+            // only for a window nobody read with this view. It used to be
             // taken every time, so the end diff named a snapshot the caller
             // never saw (A/B test, 2026-11-03), and, taken at the first
             // lookup, it missed what earlier token steps had changed.

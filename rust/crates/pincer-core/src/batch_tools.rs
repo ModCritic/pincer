@@ -258,7 +258,7 @@ impl Tool for RunStepsTool {
                     },
                     "observe": {
                         "type": "object",
-                        "description": "End-of-batch get_window_state arguments; `pid`/`window_id` default to the last step that names both. Defaults: since=\"latest\" (a diff against your last read of that window made with no query and the default max_elements; without one, against run_steps' own read before its first role/name lookup there, if no step acted there earlier; else a full read), include_screenshot=false, max_elements=250. Pass include_screenshot=true to see the window or since=null for a full read. Omit to read nothing; {} observes the last window."
+                        "description": "End-of-batch get_window_state arguments; `pid`/`window_id` default to the last step that names both. Defaults: since=\"latest\" (a diff against the most recent read of that window by any caller made with no query and the default max_elements; without one, against run_steps' own read before its first role/name lookup there, if no step acted there earlier; else a full read), include_screenshot=false, max_elements=250. Pass include_screenshot=true to see the window or since=null for a full read. Omit to read nothing; {} observes the last window."
                     }
                 },
                 "additionalProperties": false
@@ -633,10 +633,10 @@ impl Plan {
             self.session.clone(),
             started + Duration::from_millis(MAX_BATCH_MS),
         );
-        // A default diff observation diffs against the caller's last read of
-        // the window; a window the caller never read gets a baseline from
-        // the batch's first name lookup in it, unless a step acted there
-        // first (then the end read is a full read).
+        // A default diff observation diffs against the window's latest read
+        // with the same view, by any caller; a window nobody read with that
+        // view gets a baseline from the batch's first name lookup in it,
+        // unless a step acted there first (then the end read is a full read).
         if let Some(observe) = &self.observe {
             let plain_view = observe.get("query").is_none()
                 && observe.get("max_depth").is_none()
@@ -2271,8 +2271,9 @@ fn parse_observe(
     object
         .entry("max_elements")
         .or_insert_with(|| json!(DEFAULT_OBSERVE_MAX_ELEMENTS));
-    // Diff against the caller's last read of the window unless it asked for
-    // a full read (`since:null` or `full_output:true`).
+    // Diff against the window's latest read with the same view, by any
+    // caller, unless the caller asked for a full read (`since:null` or
+    // `full_output:true`).
     let full_output = object.get("full_output").and_then(Value::as_bool) == Some(true);
     match object.get("since") {
         Some(Value::Null) => {

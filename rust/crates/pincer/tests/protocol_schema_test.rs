@@ -276,8 +276,9 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
             .as_str()
             .unwrap_or_else(|| panic!("{tool}.delivery_mode description missing"));
         assert!(
-            description.contains("including Linux Chromium and macOS Chromium configurations"),
-            "{tool}.delivery_mode should name macOS and Linux: {description}"
+            description.contains("including Linux Chromium configurations")
+                && !description.contains("macOS"),
+            "{tool}.delivery_mode should name Linux only: {description}"
         );
     }
     let browser_click = tools

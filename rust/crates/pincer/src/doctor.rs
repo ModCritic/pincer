@@ -273,21 +273,20 @@ fn home_dir() -> Option<PathBuf> {
 fn append_platform_probes(report: &mut Report) {
     use platform_windows::diagnostics as diag;
 
-    // Interactive desktop session probe — the critical Windows check. SSH
+    // Interactive desktop session probe, the critical Windows check. SSH
     // (and most service contexts) land processes in Session 0 with no
-    // attached WindowStation+Desktop, which silently breaks every
-    // window-driving tool. Surface the misconfiguration directly so users
-    // don't waste hours debugging tools that are working as designed.
+    // attached WindowStation+Desktop. DriverRuntime::create refuses Session
+    // 0, so a Pincer runtime cannot start there; say so directly.
     let desktop = diag::desktop_state();
     let in_session_0 = match desktop.session_id {
         Some(0) => {
             report.push(
                 Probe::warn(
                     "interactive session",
-                    "running in Session 0 (services); window-driving tools (list_windows, click, type_text, get_window_state) will return empty results; these APIs need an attached interactive desktop.",
+                    "running in Session 0 (services); a Pincer runtime cannot start here: `pincer serve` and bare `pincer mcp` (unless the computer-history preview was admitted) exit with \"Pincer requires an interactive Windows user session\", because the window APIs need an attached interactive desktop.",
                 )
                 .with_detail(
-                    "re-run pincer from an interactive logon (RDP, console, or a scheduled task in the user's session) for the GUI tools to function.",
+                    "start the daemon from an interactive logon (RDP, console, or a scheduled task in the user's session).",
                 ),
             );
             true

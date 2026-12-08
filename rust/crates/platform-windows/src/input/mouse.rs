@@ -436,10 +436,12 @@ pub fn send_click_synthesized(
 /// Like [`send_click_synthesized`] but HOLDS the named modifier keys
 /// (cmd/shift/option/ctrl) for the duration of the click: modifier-down via
 /// SendInput before the click sequence, modifier-up after. Mirrors the macOS
-/// click `modifier` surface. Only this SendInput (foreground / desktop-scope)
-/// path can carry modifiers — the background UIA-Invoke and PostMessage paths
-/// have no keyboard state to hold them, so a `modifier` passed to a background
-/// pixel/element click is necessarily ignored on those rungs.
+/// click `modifier` surface. Only the SendInput paths (this one and
+/// [`send_click_synthesized_active_mods`], which the click tool's foreground
+/// and desktop-scope clicks use) can carry modifiers; the background
+/// UIA-Invoke and PostMessage paths have no keyboard state to hold them, so
+/// the click tool refuses a background click that passes a `modifier` with
+/// `background_unavailable`.
 pub fn send_click_synthesized_mods(
     target: u64,
     sx: i32,
