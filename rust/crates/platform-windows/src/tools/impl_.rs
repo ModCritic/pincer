@@ -3298,7 +3298,9 @@ impl Tool for ClickTool {
                 Two addressing modes:\n\n\
                 - `element_token` (from the last `get_window_state` snapshot \
                 of that window) — performs the UIA Invoke pattern on the cached element via \
-                PostMessage. No cursor move, no focus steal. Requires a prior \
+                PostMessage. No focus steal. The cursor ends where it was unless the click falls \
+                back to pen injection on a window that turns pen input into mouse input, \
+                such as WPF, which leaves the cursor on the element. Requires a prior \
                 `get_window_state(pid, window_id)` in this turn; the token is stale once \
                 the next snapshot of the same window replaces it.\n\n\
                 - `x`, `y` (window-local screenshot pixels, top-left origin of the PNG \
@@ -7646,12 +7648,13 @@ impl Tool for DragTool {
             }
         }
 
-        // delivery_mode:"background" — if a PostMessage drag would silently drop
-        // (Chromium/WPF/GTK canvas content reads mouse from the system input
-        // queue, not the per-window queue), fall back to coordinate-routed
-        // synthetic-pen drag injection instead of refusing. No foreground swap,
-        // no cursor move; the target is held non-activatable + cloaked for the
-        // stroke (mirrors the click pen path).
+        // delivery_mode:"background": if a PostMessage drag would silently drop
+        // (`would_be_silently_dropped` flags MouseMove for Chromium windows,
+        // WebView2 hosts and WPF), fall back to coordinate-routed injection
+        // instead of refusing: touch for a left drag, a barrel pen for a right
+        // one. WPF is refused inside `inject_drag_screen`. No foreground swap;
+        // the target is held non-activatable for the stroke. The user's cursor
+        // can move: see `inject_drag_screen`.
         if delivery == DeliveryMode::Background
             && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseMove)
         {

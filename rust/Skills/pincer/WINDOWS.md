@@ -18,9 +18,9 @@ Foreground and desktop actions follow the authorization boundary in
 [RUNTIME.md](RUNTIME.md#foreground-boundary). Users pay for the right
 to keep typing in their editor while an agent drives another app in
 the background. Violate this rule and every other nice property the
-driver gives you (no cursor warp, no taskbar flash, no window
-restore-and-raise) stops mattering: you just shipped a `SendInput`
-wrapper with extra steps.
+driver gives you (no taskbar flash, no window restore-and-raise, a
+cursor that stays put on most targets) stops mattering: you just
+shipped a `SendInput` wrapper with extra steps.
 
 ### How the contract is enforced per call: the `delivery_mode` field
 
@@ -32,7 +32,7 @@ strict no-foreground:
 
 | `delivery_mode`          | Behavior on Windows                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `"background"` (DEFAULT) | Never fronts and **never raises/restacks** the target, with the one exception below: macOS-aligned (mirrors CGEvent-to-pid). **Pixel clicks**: a UIA hit-test at the point first (accessibility-channel Invoke, works on UWP / WinUI3 / Win11 packaged apps, no flash); if that misses, coordinate-injected pen/touch, **but only when the target is the _visible_ window at that point**; PostMessage for plain Win32. Chromium windows skip the hit-test: a single left click is posted, other clicks are pen-injected. It returns a structured error (rather than raising or fronting): `background_occluded` when a pen-injected target is **occluded** at the point, `background_uipi_blocked` when a higher-integrity target blocks the injection, and `background_unavailable` when the event kind is known-dropped (for example Chromium keys, text and scroll, any scroll at `x,y`, WPF drags, VCL/LibreOffice accelerators, terminal / WPF text with no `element_token`) or a pen-injected click uses the middle button. **No foreground swap, ever.** The one z-order exception: an element click on an MSAA-only tree (LibreOffice) briefly raises the window and moves the real cursor for a SendInput click, then restores both. |
+| `"background"` (DEFAULT) | Never fronts and **never raises/restacks** the target, with the one exception below: macOS-aligned (mirrors CGEvent-to-pid). **Pixel clicks**: a UIA hit-test at the point first (accessibility-channel Invoke, works on UWP / WinUI3 / Win11 packaged apps, no flash); if that misses, coordinate-injected pen/touch, **but only when the target is the _visible_ window at that point**; PostMessage for plain Win32. Chromium windows skip the hit-test: a single left click is posted, other clicks are pen-injected. It returns a structured error (rather than raising or fronting): `background_occluded` when a pen-injected target is **occluded** at the point, `background_uipi_blocked` when a higher-integrity target blocks the injection, and `background_unavailable` when the event kind is known-dropped (for example Chromium keys, text and scroll, any scroll at `x,y`, WPF drags, VCL/LibreOffice accelerators, terminal / WPF text with no `element_token`) or a pen-injected click uses the middle button. **No foreground swap, ever.** The one z-order exception: an element click on an MSAA-only tree (LibreOffice) briefly raises the window and moves the real cursor for a SendInput click, then restores both. A pen-injected click on a window that turns pen input into mouse input (WPF, for example) moves the real cursor to the point and leaves it there; see [Pen injection and the user's cursor](#pen-injection-and-the-users-cursor). |
 | `"foreground"`           | SendInput with brief `SetForegroundWindow(target)` → restore. The explicit, agent-chosen rung where fronting IS allowed: required to reach occluded targets, Chromium keys, text and scroll, VCL accelerators, WPF drag, terminals, and canvas / custom-drawn surfaces with no UIA peer. Implemented for **every** input tool: `type_text` (SendInput Unicode via `send_text_synthesized`) and `scroll` (SendInput wheel via `send_wheel_synthesized`) included. Exceptions: foreground `scroll` does not activate the target (it only moves the real cursor over the point for the wheel event and back); foreground `drag` raises the window without activating it; `hotkey` on a XAML / UWP host uses the UIA accelerator path in either mode; and on ARM64, `type_text` to a `ConsoleWindowClass` window is refused in both modes. The activation and restoration are scoped to that action.                                                                                                                                                                                                                       |
 
 A `background` call never steals focus, and apart from that MSAA element
@@ -179,7 +179,9 @@ frontmost state:
   `click({pid, element_token})` instead: both route per-pid and, in
   the default background mode, leave the OS cursor alone, except an
   element click on an MSAA-only tree (LibreOffice), which moves it for
-  the click and puts it back.
+  the click and puts it back, and a pen-injected click on a window that
+  turns pen input into mouse input (such as WPF), which leaves it at the
+  click point.
 - **`SendInput(KEYBDINPUT)` with no target HWND**: same idea, it goes
   to the focused window, not your target. Use `hotkey({pid, keys:
 [...]})`, which in the background posts `WM_KEYDOWN/UP` to the named
@@ -434,8 +436,9 @@ run the self-check:
 2. **Does this command move the user's real cursor?** (`SendInput`,
    `SetCursorPos` from inline C#, AutoHotkey scripts, `nircmd
 sendmouse`.) If yes, stop; use `click({pid, x, y})` which, in the
-   default background mode, routes per-HWND via PostMessage / per-element
-   via UIA Invoke and never warps the cursor.
+   default background mode, routes per-element via UIA Invoke, per-HWND
+   via PostMessage, or by pen injection, and leaves the cursor alone
+   except in the cases under [Click semantics](#click-semantics-on-windows).
 3. **Does this command bypass pincer entirely?** (PowerShell
    GUI scripts, AutoHotkey, `SendKeys`, AppleScript-equivalent
    automation tools.) If yes, stop; find the pincer tool that
@@ -560,11 +563,12 @@ element's center and other clicks are pen-injected there.
 
 Properties:
 
-- **No mouse cursor moves.** The click is a UIA RPC, not an input
-  event. The user's cursor stays where it is. Exception: an element
-  from an MSAA-only tree (LibreOffice) gets a SendInput click that
-  briefly raises the window and moves the real cursor, then restores
-  both.
+- **The cursor usually stays put.** A UIA pattern call is an RPC, not
+  an input event, so the user's cursor stays where it is. Exceptions: an
+  element from an MSAA-only tree (LibreOffice) gets a SendInput click
+  that briefly raises the window and moves the real cursor, then
+  restores both; and a pen-injected fallback click (below) can leave the
+  cursor on the element, see [Pen injection and the user's cursor](#pen-injection-and-the-users-cursor).
 - **No window activates.** UIA Invoke does not foreground the
   target.
 - **Z-order is irrelevant** to a UIA pattern call. Works on backgrounded, occluded,
@@ -631,8 +635,10 @@ the agent saw, title bar included). The driver:
 
 Properties:
 
-- **No real cursor movement.** The agent overlay glides + pulses
-  for visual confirmation; the OS cursor is untouched.
+- **The cursor usually stays put.** UIA Invoke and PostMessage leave
+  the OS cursor alone, and the agent overlay glides and pulses for
+  visual confirmation. A pen-injected click can move it; see
+  [Pen injection and the user's cursor](#pen-injection-and-the-users-cursor).
 - **No focus steal.** Both UIA Invoke and PostMessage are async per-
   pid / per-element; the target's window does not activate.
 - **Z-order independent.** UIA hit-test honors the HWND-rooted
@@ -673,6 +679,30 @@ becomes repeated UIA Invokes.
 To open a UWP context menu,
 prefer `hotkey({pid, keys: ["shift", "f10"]})` against the focused
 UWP element.
+
+### Pen injection and the user's cursor
+
+A pen-injected click (`route:"global_input"`) and a background `drag` on
+a Chromium window or WebView2 host (touch for the left button, a pen with
+the barrel button held for the right) are routed by Windows to whatever
+window is under the point.
+Whether the user's real cursor moves depends on the window under the
+point:
+
+- A window that handles the `WM_POINTER` messages itself gets no mouse
+  messages, and the cursor stays where the user left it. Chromium does
+  this for pen input in its client area.
+- A window that leaves them to Windows gets them turned into mouse
+  messages, and Windows moves the cursor to the click point and leaves it
+  there. A drag pulls the cursor along and leaves it at the end point;
+  Pincer's attempt to put it back after a touch drag did not work in
+  testing. WPF windows behave this way for pen-injected clicks.
+
+Measured 2026-12-08 in a Windows 10 21H2 VM, polling the cursor position
+in a 1 ms loop, with a test window of each kind and a WPF window. The
+Chromium line comes from Chromium's source
+(`ui/views/win/hwnd_message_handler.cc`); Chrome itself, GTK and Tk
+were not tested, and neither was touch on Chromium.
 
 ## UWP / packaged apps: the AUMID layer
 

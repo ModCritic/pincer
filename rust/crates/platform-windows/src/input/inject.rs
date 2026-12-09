@@ -1,7 +1,7 @@
-//! Universal background mouse actuator: coordinate-routed pointer/touch
-//! injection that delivers a click to whatever window sits under a screen
-//! point **without** `SetForegroundWindow` and **without** moving the user's
-//! mouse cursor.
+//! Universal background mouse actuator: coordinate-routed pen/touch injection
+//! that delivers a click or drag to whatever window sits under a screen point
+//! **without** `SetForegroundWindow`. Whether the user's mouse cursor moves
+//! depends on that window; see [`inject_click_screen`].
 //!
 //! Why this exists: the PostMessage path (`mouse::post_click`) is invisible and
 //! never raises, but Chromium/Electron/GTK/WPF content silently ignore posted
@@ -24,8 +24,9 @@
 //! it (occluded at the point), the caller returns `background_unavailable`
 //! rather than raising it (see `target_visible_at_point`).
 //!
-//! Scope: left-button taps (single/double/triple). Right/middle have no clean
-//! touch mapping; callers fall back to their existing routing for those.
+//! Scope: left and right clicks of any count (pen taps, with the barrel button
+//! held for right) and drags (touch for left, barrel pen for right). Middle has
+//! no pen or touch mapping, so those calls return an error.
 
 use anyhow::{bail, Result};
 use core::ffi::c_void;
@@ -229,11 +230,11 @@ const PEN_FLAG_BARREL: u32 = 0x00000001;
 // as `background_unavailable` (see `target_visible_at_point`) and the agent
 // escalates to `delivery_mode:"foreground"` instead of the driver raising it.
 
-/// One down→up **pen** tap at screen `(sx, sy)`. When `barrel` is set the pen's
-/// barrel button is held for the contact, which the system maps to a secondary
-/// (right) click — both for `WM_POINTER`-aware apps (Chromium/WPF/UWP) and via
-/// pen→mouse promotion for legacy Win32. A fresh synthetic pen device is
-/// created and destroyed per tap (right/middle clicks are rare).
+/// `count` down→up **pen** taps at screen `(sx, sy)`. When `barrel` is set the
+/// pen's barrel button is held for the contact. Windows' pen-to-mouse promotion
+/// turns a barrel tap into a right click; a window that handles pen messages
+/// itself gets the barrel flag in the pen info. One synthetic pen device is
+/// created for the call and destroyed after its last tap.
 fn pen_taps(sx: i32, sy: i32, barrel: bool, count: usize) -> Result<()> {
     unsafe {
         let dev = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT)
@@ -289,13 +290,22 @@ fn pen_taps(sx: i32, sy: i32, barrel: bool, count: usize) -> Result<()> {
 }
 
 /// Inject a click at **screen** coordinates `(sx, sy)`, routed by the system to
-/// whatever window is under that point — without a foreground swap and without
-/// moving the user's cursor. The target is cloaked for the duration so any
-/// click-activation raise stays invisible, then the user's foreground is
-/// restored.
+/// whatever window is under that point, without a foreground swap. The target
+/// is held non-activatable ([`NoActivateGuard`]) for the taps, then the user's
+/// foreground is restored.
 ///
-/// - `left`  → synthetic-pen primary tap (proven path; promoted to a left click
-///   for non-pointer-aware apps, and accepted directly by Chromium/WPF/UWP).
+/// Whether the user's cursor moves depends on the window under the point. One
+/// that handles the pen's `WM_POINTER*` messages itself gets no mouse messages,
+/// and the cursor stays where the user left it. Chromium does this for pen
+/// input in its client area (`HandlePointerEventTypePen` in
+/// `ui/views/win/hwnd_message_handler.cc`), except during a drag-and-drop it
+/// started. One that leaves them to `DefWindowProc` gets them promoted to mouse
+/// messages, and Windows moves the cursor to the tap point and leaves it there.
+/// A WPF window behaved this way. Measured 2026-12-08 in a Windows 10 21H2 VM,
+/// polling the cursor position in a 1 ms loop.
+///
+/// - `left`  → synthetic-pen primary tap (promoted to a left click for a window
+///   that leaves pen messages to `DefWindowProc`).
 /// - `right` → synthetic-pen tap with the barrel button held (secondary click).
 /// - `middle`→ unsupported (no clean pointer mapping); returns `Err` so the
 ///   caller can fall back to its existing routing / structured error.
@@ -585,23 +595,21 @@ static TOUCH_DEV: Mutex<isize> = Mutex::new(0);
 
 /// One **touch** press-drag-release from screen `(sx0,sy0)` to `(sx1,sy1)` with
 /// `steps` interpolated in-contact moves, via the persistent [`TOUCH_DEV`].
-/// Unlike a pen (an absolute *cursor* device — injecting one drags the user's
-/// mouse pointer along), a touch contact from a standing digitizer is consumed
-/// as touch/stylus and does NOT move the user's cursor. Serialized on the
+/// The cursor behaves as it does for a pen tap (see [`inject_click_screen`]):
+/// it stays put on a window that handles `WM_POINTER*` itself and moves to the
+/// contact on one that leaves them to `DefWindowProc`. Serialized on the
 /// single shared device (one stroke at a time across all sessions).
 fn touch_drag(sx0: i32, sy0: i32, sx1: i32, sy1: i32, steps: usize) -> Result<()> {
     let mut dev_guard = TOUCH_DEV.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
-        // A non-pointer-aware window (WPF) makes the OS promote the PRIMARY touch
-        // contact to a mouse event, which drags the system cursor to the contact
-        // — and the OS gates delivery on the cursor actually reaching it, so the
-        // move can't be prevented from a background process (pinning/clipping the
-        // cursor just drops the input). What we CAN do is snap the cursor back to
-        // exactly where the user left it the instant the stroke ends, so the net
-        // displacement is zero and (with a fast, few-step stroke) the excursion
-        // is a brief flick rather than a sustained drag. Pointer-aware targets
-        // (Chromium) never promote, so the cursor never moves and this restore is
-        // a harmless no-op.
+        // A window that leaves WM_POINTER* to DefWindowProc gets the PRIMARY
+        // touch contact promoted to mouse messages, and Windows moves the system
+        // cursor to the contact. Pinning or clipping the cursor to stop the move
+        // reportedly drops the input instead (not re-tested). The SetCursorPos
+        // calls after the stroke try to put the cursor back where the user left
+        // it. In the 2026-12-08 VM test they did not: on such a window the cursor
+        // was still at the stroke's end a second later. On a window that handles
+        // WM_POINTER* itself the cursor never moved, and the restore does nothing.
         let mut cpos = POINT::default();
         let have_cpos = GetCursorPos(&mut cpos).is_ok();
         let dev = if *dev_guard != 0 {
@@ -670,11 +678,10 @@ fn touch_drag(sx0: i32, sy0: i32, sx1: i32, sy1: i32, steps: usize) -> Result<()
         sleep(Duration::from_millis(2));
         let up = mk(POINTER_FLAG_UP, sx1, sy1);
         res = res.and(InjectSyntheticPointerInput(dev, &[up]));
-        // Snap the cursor back to where the user left it. The OS processes the
-        // promoted mouse messages slightly after injection, so a single restore
-        // right after the `up` can be overrun by that late move — settle briefly,
-        // then restore, and restore once more to win the race. No-op for
-        // pointer-aware targets (Chromium) that never moved the cursor.
+        // Try to put the cursor back where the user left it (see the note at the
+        // top of this function: in the 2026-12-08 test it stayed at the stroke's
+        // end). The OS processes the promoted mouse messages slightly after
+        // injection, so this restores, settles briefly, and restores once more.
         if have_cpos {
             let _ = SetCursorPos(cpos.x, cpos.y);
             sleep(Duration::from_millis(12));
@@ -687,13 +694,13 @@ fn touch_drag(sx0: i32, sy0: i32, sx1: i32, sy1: i32, steps: usize) -> Result<()
 }
 
 /// Inject a press-drag-release at **screen** coordinates, routed by the system
-/// to whatever window is under the path — without a foreground swap and without
-/// moving the user's cursor. This is the background fallback for canvases whose
-/// content (Chromium/WPF/GTK) silently drops a PostMessage drag: synthetic-pen
-/// input arrives through the system input queue and is accepted directly
-/// (Chromium/WPF) or promoted to mouse for legacy Win32. `left` → primary
-/// stroke, `right` → barrel-held secondary stroke; the target is held
-/// non-activatable + cloaked so any transient raise stays invisible.
+/// to whatever window is under the path, without a foreground swap. This is the
+/// background fallback for windows that drop a PostMessage drag. `left` is a
+/// touch stroke (`touch_drag`), `right` a pen stroke with the barrel button
+/// held (`pen_drag`); WPF targets are refused below. The target is held
+/// non-activatable for the stroke. As with [`inject_click_screen`], the cursor
+/// stays put on a window that handles `WM_POINTER*` itself; on one that leaves
+/// them to `DefWindowProc`, the cursor follows the stroke and stays at its end.
 pub fn inject_drag_screen(
     target: u64,
     sx0: i32,
