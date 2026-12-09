@@ -466,7 +466,11 @@ impl Tool for ClickTool {
                 virtual pointer sends a synthetic X press (path x11_xsendevent). Qt takes \
                 synthetic presses whether or not its window is active; GTK3/4 and LibreOffice \
                 drop them, so there a pixel click with no accessible control under it is \
-                refused (background_unavailable). If `hit:` names an element you did not aim \
+                refused (background_unavailable). In background on X11, a click with \
+                `modifier`, by token or pixel, skips the accessible action and the virtual \
+                pointer: its only route is that synthetic X press, carrying the modifiers, so in \
+                GTK3/4 and LibreOffice use delivery_mode foreground for it. If `hit:` names an \
+                element you did not aim \
                 at, that element's action ran. The tree can hold invisible items (entries of \
                 closed menus), so on a surface with no action of its own (a text area) prefer \
                 delivery_mode foreground. When a token \
