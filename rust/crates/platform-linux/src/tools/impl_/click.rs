@@ -469,7 +469,8 @@ impl Tool for ClickTool {
                 refused (background_unavailable). In background on X11, a click with \
                 `modifier`, by token or pixel, skips the accessible action and the virtual \
                 pointer: its only route is that synthetic X press, carrying the modifiers, so in \
-                GTK3/4 and LibreOffice use delivery_mode foreground for it. If `hit:` names an \
+                GTK3/4 and LibreOffice it is refused (background_unavailable) before anything is \
+                sent: use delivery_mode foreground for it. If `hit:` names an \
                 element you did not aim \
                 at, that element's action ran. The tree can hold invisible items (entries of \
                 closed menus), so on a surface with no action of its own (a text area) prefer \
@@ -834,6 +835,11 @@ impl ClickTool {
             _ => None,
         };
         if let (Some(idx), false) = (elem_idx_resolved, kind.is_gesture()) {
+            if let Some(refusal) =
+                unavailable_modified_click_background(pid, delivery, !modifiers.is_empty())
+            {
+                return refusal;
+            }
             // The observed element: its proven AT-SPI identity and the frame
             // the snapshot recorded. Every route below acts on that identity
             // (or its cached frame); the live ordinal `idx` is only an
@@ -1259,6 +1265,11 @@ impl ClickTool {
                 }
             }
         };
+        if let Some(refusal) =
+            unavailable_modified_click_background(pid, delivery, !modifiers.is_empty())
+        {
+            return refusal;
+        }
 
         crate::overlay::send_command_for(
             cursor_id.clone(),

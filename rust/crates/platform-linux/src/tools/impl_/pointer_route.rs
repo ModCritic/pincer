@@ -331,6 +331,28 @@ pub(super) fn unavailable_held_button_background(
     Some(crate::input::delivery::background_unavailable_error(reason))
 }
 
+/// The refusal for a background X11 click with `modifier` (token, pixel,
+/// double or right click) on a target whose toolkit drops synthetic presses
+/// (GTK3/4, LibreOffice). The press is such a click's only background route,
+/// so it is refused before anything is sent, with or without a virtual
+/// pointer in the session.
+pub(super) fn unavailable_modified_click_background(
+    pid: u32,
+    delivery: crate::input::delivery::DeliveryMode,
+    modified: bool,
+) -> Option<ToolResult> {
+    use crate::input::delivery::BackgroundUnavailable;
+    (modified
+        && !delivery.is_foreground()
+        && !crate::wayland::wayland_input_enabled()
+        && synthetic_press_is_dropped(pid))
+    .then(|| {
+        crate::input::delivery::background_unavailable_error(
+            BackgroundUnavailable::ModifiedPressDropped,
+        )
+    })
+}
+
 /// Chromium's X11 renderer drops synthetic input sent to an occluded,
 /// unfocused toplevel. Returning success here would be a silent loss, so all
 /// input tools expose the same typed refusal and leave foreground activation

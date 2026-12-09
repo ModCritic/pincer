@@ -70,6 +70,11 @@ pub enum BackgroundUnavailable {
     /// focus (round 2 of the first-call test: a drag refusal named "the
     /// globally focused widget" while the target already held the focus).
     SyntheticPointerDropped,
+    /// X11 click with modifier keys: its only background route is a synthetic
+    /// `XSendEvent` press (accessible actions and the virtual pointer carry no
+    /// modifier state), which the target's toolkit ignores. A virtual pointer
+    /// in the session does not change that.
+    ModifiedPressDropped,
     /// WebKitGTK rejects synthetic XSendEvent input and no real target-addressed
     /// pointer backend is available in this session.
     WebKitSyntheticInput,
@@ -81,6 +86,7 @@ impl BackgroundUnavailable {
             Self::ChromiumInput => "background_unavailable",
             Self::FocusedInputOnly => "background_unavailable",
             Self::SyntheticPointerDropped => "background_unavailable",
+            Self::ModifiedPressDropped => "background_unavailable",
             Self::WebKitSyntheticInput => "background_unavailable",
         }
     }
@@ -97,6 +103,11 @@ impl BackgroundUnavailable {
             Self::SyntheticPointerDropped => {
                 "this app ignores synthetic X pointer events, the only background pointer \
                  route in this session (it has no virtual pointer)"
+            }
+            Self::ModifiedPressDropped => {
+                "this app ignores synthetic X pointer events, and a click with modifier keys \
+                 has no other background route (accessible actions and the virtual pointer \
+                 carry no modifier state)"
             }
             Self::WebKitSyntheticInput => {
                 "WebKitGTK rejects synthetic XSendEvent input and this session has no real target-addressed pointer backend"

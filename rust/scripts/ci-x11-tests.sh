@@ -42,6 +42,7 @@ lib_tests=(
     overlay::tests::x11_overlay_input_shape_stays_empty_and_clicks_pass_through_after_resize
     overlay::tests::x11_overlay_owner_stays_click_through_across_cursor_lifecycle_and_randr
     tools::impl_::held_button_live_tests::a_held_button_is_released_after_its_window_closed
+    tools::impl_::pixel_click_live_tests::a_modified_background_pixel_click_on_gtk_is_refused_before_sending
     tools::impl_::pixel_click_live_tests::a_modified_background_pixel_click_reports_synthetic_events
     x11::tests::shared_query_connection_survives_restart_and_display_change
 )

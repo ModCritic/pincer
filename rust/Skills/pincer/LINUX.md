@@ -425,7 +425,9 @@ needs a real Xorg + `/dev/uinput`**: under Xvnc / minimal containers without
 uinput, escalate to `delivery_mode:"foreground"`. A click with `modifier` skips
 both: it goes out as a synthetic XSendEvent press that carries the modifier
 state (`x11_xsendevent`). GTK 3/4 and LibreOffice drop synthetic presses, so
-use `delivery_mode:"foreground"` for a modified click there. The AT-SPI path only fires
+there a modified background click is refused (`background_unavailable`) before
+anything is sent, with or without a virtual pointer; use
+`delivery_mode:"foreground"`. The AT-SPI path only fires
 a control under the point: when the hit test finds nothing deeper than the
 application's own frame or window (Chromium page content before its AT-SPI
 tree is populated), no action is fired. Chromium/Electron targets without a

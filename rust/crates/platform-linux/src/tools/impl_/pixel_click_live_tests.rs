@@ -122,3 +122,102 @@ async fn modified_click_reports_synthetic_events() {
         "{structured}"
     );
 }
+
+/// A file named like the GTK 3 library, mapped into this process, so that
+/// `/proc/<pid>/maps` (what Pincer reads to name the toolkit) shows GTK.
+struct LooksLikeGtk {
+    _dir: tempfile::TempDir,
+    _map: memmap2::Mmap,
+}
+
+impl LooksLikeGtk {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("scratch folder");
+        let path = dir.path().join("libgtk-3.so.0");
+        std::fs::write(&path, [0u8; 4096]).expect("write the stand-in library");
+        let file = std::fs::File::open(&path).expect("open the stand-in library");
+        // SAFETY: the file is private to this test and nothing writes to it
+        // while it is mapped.
+        let map = unsafe { memmap2::Mmap::map(&file) }.expect("map the stand-in library");
+        Self {
+            _dir: dir,
+            _map: map,
+        }
+    }
+}
+
+/// A background click with `modifier` on a GTK or LibreOffice window has one
+/// route, a synthetic press, and those toolkits drop it. So it is refused
+/// before anything is sent, for that reason, whether or not the session has a
+/// virtual pointer (it carries no modifier state either).
+#[test]
+#[ignore = "starts its own Xvfb; run inside a sandbox"]
+fn a_modified_background_pixel_click_on_gtk_is_refused_before_sending() {
+    const MARKER: &str = "MODIFIED_PIXEL_CLICK_ON_GTK_REFUSED";
+    if in_child() {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(modified_click_on_gtk_is_refused());
+        println!("{MARKER}");
+        return;
+    }
+    let server = Server::start(XVFB_ARGS);
+    let output = run_child(
+        "tools::impl_::pixel_click_live_tests::a_modified_background_pixel_click_on_gtk_is_refused_before_sending",
+        &server.display,
+    );
+    assert_child_passed(&output, MARKER);
+}
+
+async fn modified_click_on_gtk_is_refused() {
+    let _gtk = LooksLikeGtk::new();
+    assert!(
+        synthetic_press_is_dropped(std::process::id()),
+        "the test process passes for a GTK app"
+    );
+    let (conn, screen_num) = RustConnection::connect(None).expect("connect");
+    let root = conn.setup().roots[screen_num].root;
+    let window = button_window(&conn, root);
+    let tool = ClickTool {
+        state: ToolState::new(),
+    };
+    let result = tool
+        .invoke(json!({
+            "pid": std::process::id(),
+            "window_id": window,
+            "x": 50,
+            "y": 60,
+            "modifier": ["ctrl"],
+            "delivery_mode": "background",
+            (pincer_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG): true,
+        }))
+        .await;
+    assert_eq!(result.is_error, Some(true), "{:?}", result.content);
+    let structured = result.structured_content.expect("structured refusal");
+    assert_eq!(structured["code"], "background_unavailable", "{structured}");
+    assert_eq!(
+        structured["escalation"]["recommended"], "foreground",
+        "{structured}"
+    );
+    // The refusal gives the modifier as the reason: the session's lack of a
+    // virtual pointer is not what stops this click.
+    assert!(
+        structured["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("modifier")),
+        "{structured}"
+    );
+
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        match conn.poll_for_event().expect("poll X events") {
+            Some(Event::ButtonPress(press)) if press.event == window => {
+                panic!("a press reached the window: {press:?}")
+            }
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
