@@ -440,6 +440,8 @@ mod pointer_argument_tests;
 #[cfg(test)]
 mod held_button_live_tests;
 #[cfg(test)]
+mod pixel_click_live_tests;
+#[cfg(test)]
 mod type_text_readback_tests;
 #[cfg(test)]
 mod click_delegation_tests;

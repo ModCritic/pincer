@@ -402,7 +402,7 @@ Each input rung and its stable public route:
 | Modality                        | `delivery_mode`           | `route`                                                              | Postcondition proof                                      |
 | ------------------------------- | ------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------- |
 | Element click (`element_token`) | `background`              | `accessibility`; `global_input` when a virtual pointer clicks a focus-taking control or an on-screen menu entry; `synthetic_events` (XSendEvent) for a modified click; a pixel click at the element (`global_input`, or `synthetic_events` without a virtual pointer) when its AT-SPI action is missing or fails | Use `verify_state`; invocation alone is not confirmation |
-| **element px action (x,y)**     | `background`              | `accessibility` when AT-SPI-at-point lands, otherwise `global_input`, or `synthetic_events` without a virtual pointer | Use `verify_state` or multimodal reading                 |
+| **element px action (x,y)**     | `background`              | `accessibility` when AT-SPI-at-point lands, otherwise `global_input`, or `synthetic_events` without a virtual pointer; `synthetic_events` (XSendEvent) for a modified click | Use `verify_state` or multimodal reading                 |
 | Pixel (px) click, escalated     | `foreground`              | `global_input`                                                       | Use `verify_state` or multimodal reading                 |
 | `type_text` into editable       | `background`              | `accessibility`                                                      | `confirmed` only with `value_readback` evidence          |
 | `type_text`, non-editable focus | `background`/`foreground` | `synthetic_events` or `global_input`                                 | Use `verify_state` or multimodal reading                 |
@@ -414,7 +414,10 @@ virtual-pointer path (`mpx_pointer`) for non-AX surfaces, for right, middle
 and double clicks, and for a focus-taking control (an entry, spin button,
 slider or table cell) under the point, **and that path
 needs a real Xorg + `/dev/uinput`**: under Xvnc / minimal containers without
-uinput, escalate to `delivery_mode:"foreground"`. The AT-SPI path only fires
+uinput, escalate to `delivery_mode:"foreground"`. A click with `modifier` skips
+both: it goes out as a synthetic XSendEvent press that carries the modifier
+state (`x11_xsendevent`). GTK 3/4 and LibreOffice drop synthetic presses, so
+use `delivery_mode:"foreground"` for a modified click there. The AT-SPI path only fires
 a control under the point: when the hit test finds nothing deeper than the
 application's own frame or window (Chromium page content before its AT-SPI
 tree is populated), no action is fired. Chromium/Electron targets without a

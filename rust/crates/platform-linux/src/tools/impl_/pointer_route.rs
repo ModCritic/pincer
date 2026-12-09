@@ -386,12 +386,12 @@ pub(super) enum PointerRoute {
 impl PointerRoute {
     /// Result `path`. The Wayland routes report their own labels and build
     /// no `PointerRoute`.
-    pub(super) fn path(&self) -> Option<&'static str> {
+    pub(super) fn path(&self) -> &'static str {
         match self {
-            Self::Mpx(_) => Some(crate::input::MPX_POINTER_PATH),
-            Self::Atspi(_) => Some("x11_atspi"),
-            Self::Synthetic(_) => Some("x11_xsendevent"),
-            Self::Foreground | Self::ForegroundPopups(_) => Some("x11_xtest_fg"),
+            Self::Mpx(_) => crate::input::MPX_POINTER_PATH,
+            Self::Atspi(_) => "x11_atspi",
+            Self::Synthetic(_) => "x11_xsendevent",
+            Self::Foreground | Self::ForegroundPopups(_) => "x11_xtest_fg",
         }
     }
 
@@ -411,13 +411,11 @@ impl PointerRoute {
     /// is recorded but never confirms.
     pub(super) fn structured(&self, mode_label: &str) -> Value {
         let mut v = json!({
+            "path": self.path(),
             "verified": false,
             "effect": "unverifiable",
             "delivery_mode": mode_label,
         });
-        if let Some(path) = self.path() {
-            v["path"] = json!(path);
-        }
         if let Self::Atspi(hit) = self {
             v["hit"] = json!({
                 "role": hit.role,
@@ -505,7 +503,7 @@ impl PointerRoute {
                     "detail": format!(
                         "{} appeared after the {} at ({}, {}); get_window_state(pid, window_id=<popup window_id>) lists its items",
                         popup_list(&effect.popups),
-                        self.path().unwrap_or("pointer"),
+                        self.path(),
                         effect.x,
                         effect.y
                     ),
@@ -660,10 +658,8 @@ impl PointerRoute {
                 format!("(delivery_mode={mode_label}, path=x11_xtest_fg);")
             }
             _ => format!(
-                "(delivery_mode={mode_label}{}); not verified: {POINTER_CHECK}.",
+                "(delivery_mode={mode_label}, path={}); not verified: {POINTER_CHECK}.",
                 self.path()
-                    .map(|p| format!(", path={p}"))
-                    .unwrap_or_default()
             ),
         }
     }
@@ -893,6 +889,11 @@ fn hyprland_foreground_semantic_click_preserves_pointer_gestures() {
     }
 }
 
+/// An X11 pixel click that carries keyboard modifiers. The AT-SPI and
+/// virtual-pointer routes take no modifier state, so the press goes out as a
+/// synthetic `XSendEvent` with the modifiers in its `state` field, and the
+/// result reports that route (path `x11_xsendevent`). `lx`,`ly` are
+/// window-local. Blocking; call inside spawn_blocking.
 pub(super) fn x11_pixel_click_no_focus_steal_modifiers(
     xid: u64,
     lx: i32,
@@ -900,6 +901,7 @@ pub(super) fn x11_pixel_click_no_focus_steal_modifiers(
     button: u8,
     count: usize,
     modifiers: &[&str],
-) -> anyhow::Result<()> {
-    crate::input::send_click_with_modifiers(xid, lx, ly, count, button, modifiers)
+) -> anyhow::Result<PointerRoute> {
+    crate::input::send_click_with_modifiers(xid, lx, ly, count, button, modifiers)?;
+    Ok(PointerRoute::Synthetic(None))
 }

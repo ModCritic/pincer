@@ -790,8 +790,9 @@ fn transport_from_legacy(
         // set_value on a Qt combo box in the background: the popup row is
         // pressed with a synthetic XSendEvent click when no uinput exists.
         "x11_xsendevent" | "click_select_xsendevent" => ActionTransport::LinuxXSendEvent,
-        "x11_pixel" | "x11_pixel_fg" | "x11_xtest_fg" | "xtest" | "xtest_desktop"
-        | "xtest_core_grab" => ActionTransport::LinuxXTest,
+        "x11_xtest_fg" | "xtest" | "xtest_desktop" | "xtest_core_grab" => {
+            ActionTransport::LinuxXTest
+        }
         "wayland_activate" | "wayland_focused" => ActionTransport::LinuxLibei,
         "wayland_desktop" => ActionTransport::LinuxWaylandVirtualPointer,
         "cua_compositor_inject" | "wayland_cua_compositor" => {
@@ -2066,8 +2067,6 @@ mod tests {
             "wayland_atspi",
             "x11_atspi",
             "pty",
-            "x11_pixel",
-            "x11_pixel_fg",
             "x11_xtest_fg",
             "xtest",
             "xtest_desktop",

@@ -1459,18 +1459,17 @@ impl ClickTool {
                         return Ok(("x11_xtest_fg", None, None));
                     }
                 }
-                if modifiers_for_task.is_empty() {
+                let route = if modifiers_for_task.is_empty() {
                     // The MPX press train runs under its own (settled) focus
                     // guard inside the helper; its report rides on the route.
-                    let route = x11_pixel_click_no_focus_steal(
+                    x11_pixel_click_no_focus_steal(
                         &cursor_id_for_task,
                         xid,
                         xi,
                         yi,
                         button,
                         count,
-                    )?;
-                    return Ok((route.path().unwrap_or("x11_pixel"), Some(route), None));
+                    )?
                 } else {
                     let modifier_refs: Vec<&str> =
                         modifiers_for_task.iter().map(String::as_str).collect();
@@ -1481,9 +1480,9 @@ impl ClickTool {
                         button,
                         count,
                         &modifier_refs,
-                    )?;
-                }
-                Ok((if fg { "x11_pixel_fg" } else { "x11_pixel" }, None, None))
+                    )?
+                };
+                Ok((route.path(), Some(route), None))
             };
             if delivery.is_foreground() {
                 let mut opts = crate::input::ForegroundOptions::pointer().for_pid(pid);
