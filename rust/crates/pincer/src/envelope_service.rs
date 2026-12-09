@@ -15,7 +15,7 @@
 //! sessions require a separate trusted launcher opt-in and an already
 //! acknowledged unrestricted runtime.
 
-use pincer_sdk::remote::DriverRequestEnvelope;
+use pincer_sdk::remote::{DriverRequestEnvelope, DriverResponseEnvelope, DRIVER_ENVELOPE_VERSION};
 use pincer_sdk::remote_receiver::DriverEnvelopeReceiver;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -40,6 +40,7 @@ pub(crate) struct Service {
     entries: Mutex<HashMap<String, Entry>>,
     factory: Arc<Factory>,
     exchanges: tokio::sync::Semaphore,
+    permission_gate: crate::permission_gate::PermissionGate,
 }
 
 struct Active {
@@ -68,19 +69,33 @@ impl Drop for Service {
 impl Service {
     #[cfg(test)]
     pub(crate) fn for_test(factory: Arc<Factory>) -> Arc<Self> {
+        Self::for_test_gated(
+            factory,
+            crate::permission_gate::PermissionGate::for_test(false),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_gated(
+        factory: Arc<Factory>,
+        permission_gate: crate::permission_gate::PermissionGate,
+    ) -> Arc<Self> {
         Arc::new(Self {
             entries: Mutex::new(HashMap::new()),
             factory,
             exchanges: tokio::sync::Semaphore::new(MAX_EXCHANGES),
+            permission_gate,
         })
     }
 
     pub(crate) fn for_sdk(sdk: Arc<crate::sdk_adapter::SdkAdapter>) -> anyhow::Result<Arc<Self>> {
         let mode = configured_session_mode()?;
+        let permission_gate = sdk.permission_gate();
         Ok(Arc::new(Self {
             entries: Mutex::new(HashMap::new()),
             factory: Arc::new(move || sdk.create_envelope_receiver(mode)),
             exchanges: tokio::sync::Semaphore::new(MAX_EXCHANGES),
+            permission_gate,
         }))
     }
 
@@ -168,6 +183,20 @@ impl Service {
                     .try_acquire()
                     .map_err(|_| (429, "exchange_limit"))?;
                 let envelope: DriverRequestEnvelope = decode(&request.body)?;
+                if envelope.operation == "call" && self.permission_gate.pending() {
+                    // Refuse before the receiver: its ledger would answer a
+                    // retry of this request_id with duplicate_request.
+                    return serde_json::to_value(DriverResponseEnvelope {
+                        envelope_version: DRIVER_ENVELOPE_VERSION,
+                        request_id: envelope.request_id,
+                        ok: false,
+                        result: None,
+                        error: Some(crate::permission_gate::REFUSAL.into()),
+                        error_code: Some(crate::permission_gate::ERROR_CODE.into()),
+                        completion_known: true,
+                    })
+                    .map_err(|_| (500, "serialization_failed"));
+                }
                 let mut response = active.receiver.exchange(generation, envelope).await;
                 if !response_fits(&response) {
                     active.receiver.close();
@@ -465,6 +494,7 @@ mod tests {
             Arc::new(Service {
                 entries: Mutex::new(HashMap::new()),
                 exchanges: tokio::sync::Semaphore::new(MAX_EXCHANGES),
+                permission_gate: crate::permission_gate::PermissionGate::for_test(false),
                 factory: Arc::new(move || {
                     Ok((
                         DriverEnvelopeReceiver::new(Arc::new(Fake(count.clone()))),
@@ -514,6 +544,7 @@ mod tests {
         Arc::new(Service {
             entries: Mutex::new(HashMap::new()),
             exchanges: tokio::sync::Semaphore::new(MAX_EXCHANGES),
+            permission_gate: crate::permission_gate::PermissionGate::for_test(false),
             factory: Arc::new(move || {
                 Ok((
                     DriverEnvelopeReceiver::new(Arc::new(SpecialFake { oversized })),

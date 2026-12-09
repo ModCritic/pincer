@@ -597,6 +597,13 @@ async fn dispatch_request(
     transport_session: &str,
 ) -> Option<Response> {
     req.id.as_ref()?;
+    // Before the session identity and the observation, like the socket.
+    if let Some(refusal) = sdk.permission_gate().refuse_mcp_tool_call(&req) {
+        return Some(pincer_core::mcp_text_results::for_client(
+            &req.method,
+            refusal,
+        ));
+    }
     apply_session_identity(&mut req, transport_session);
     let session_context = req.tool_call().ok().and_then(|call| {
         sdk.begin_tool_call(
@@ -1437,6 +1444,48 @@ mod tests {
             .iter()
             .filter_map(|session| session["session"].as_str().map(str::to_owned))
             .collect()
+    }
+
+    /// While the macOS permission gate is pending, HTTP refuses a tool call
+    /// the way the daemon socket does and runs nothing; requests that run no
+    /// tool still answer, and the same call runs once the gate clears.
+    #[tokio::test]
+    async fn http_tool_calls_wait_for_the_permission_gate() {
+        let _runtime_guard = crate::test_runtime_lock().lock().await;
+        let gate = crate::permission_gate::PermissionGate::for_test(true);
+        let sdk = crate::sdk_adapter::SdkAdapter::load_with_permission_gate(
+            crate::build_driver_without_cursor(),
+            gate,
+        )
+        .await
+        .expect("SDK adapter");
+        let start = br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"start_session","arguments":{"session":"http-gate-test"}}}"#;
+        let refused = dispatch(start, &sdk, "http-gate-transport").await.unwrap();
+        let refused: serde_json::Value = serde_json::from_str(&refused).unwrap();
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert_eq!(
+            refused["result"]["content"][0]["text"],
+            crate::permission_gate::REFUSAL
+        );
+        assert_eq!(refused["result"]["structuredContent"]["exit_code"], 75);
+        assert!(
+            !session_labels(&sdk).contains(&"http-gate-test".to_owned()),
+            "start_session ran while the gate was pending"
+        );
+
+        let list = br#"{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}}"#;
+        let listed = dispatch(list, &sdk, "http-gate-transport").await.unwrap();
+        let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+        assert!(listed["result"]["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty()));
+
+        gate.set_pending(false);
+        let ran = dispatch(start, &sdk, "http-gate-transport").await.unwrap();
+        let ran: serde_json::Value = serde_json::from_str(&ran).unwrap();
+        assert_ne!(ran["result"]["isError"], true, "{ran}");
+        assert!(session_labels(&sdk).contains(&"http-gate-test".to_owned()));
+        sdk.shutdown().await.expect("SDK shutdown");
     }
 
     /// MCP 2025-06-18, Basic > Transports > Streamable HTTP > Session

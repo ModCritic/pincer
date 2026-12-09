@@ -55,6 +55,7 @@ pub struct SdkAdapter {
     _session_end_hook: pincer_core::session::SessionEndHookRegistration,
     _session_revive_hook: pincer_core::session::SessionReviveHookRegistration,
     session_lifecycle: tokio::sync::Mutex<()>,
+    permission_gate: crate::permission_gate::PermissionGate,
 }
 
 impl SdkAdapter {
@@ -88,6 +89,15 @@ impl SdkAdapter {
     }
 
     pub async fn load(driver: Arc<Pincer>) -> anyhow::Result<Arc<Self>> {
+        Self::load_with_permission_gate(driver, crate::permission_gate::PermissionGate::process())
+            .await
+    }
+
+    /// [`Self::load`] with the permission gate the adapter's transports read.
+    pub(crate) async fn load_with_permission_gate(
+        driver: Arc<Pincer>,
+        permission_gate: crate::permission_gate::PermissionGate,
+    ) -> anyhow::Result<Arc<Self>> {
         let tools_json = driver
             .list_tools_json()
             .await
@@ -140,7 +150,13 @@ impl SdkAdapter {
             _session_end_hook: session_end_hook,
             _session_revive_hook: session_revive_hook,
             session_lifecycle: tokio::sync::Mutex::new(()),
+            permission_gate,
         }))
+    }
+
+    /// The gate every transport that executes tools checks first.
+    pub(crate) fn permission_gate(&self) -> crate::permission_gate::PermissionGate {
+        self.permission_gate
     }
 
     pub fn tools_list(&self) -> Value {

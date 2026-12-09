@@ -268,11 +268,10 @@ editor state.
    `direct_capture_status` is `"not_checked"` until the explicit grant flow.
    - If it prints `"status": "unknown"` with no grant booleans, no daemon
      answered under its own TCC identity. A daemon whose permission gate
-     (on by default) still waits for both grants refuses tool calls from the
-     CLI and the default `pincer mcp` proxy with `permissions_pending`; if
-     the grants do not arrive within the gate's 10 minutes, it keeps
-     refusing until it is restarted. Stop and
-     ask the user to run `pincer permissions grant`.
+     (on by default) still waits for both grants refuses every tool call with
+     `permissions_pending`, whichever transport it arrives on; if the grants
+     do not arrive within the gate's 10 minutes, it keeps refusing until it
+     is restarted. Stop and ask the user to run `pincer permissions grant`.
    - If Accessibility is `false`, stop. AX reads and actions cannot work;
      tell the user to run `pincer permissions grant` and approve it.
    - If Screen Recording is `false`, continue only when the task can be

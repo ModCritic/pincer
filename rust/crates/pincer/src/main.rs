@@ -27,6 +27,7 @@ mod history_runtime;
 mod mcp_envelope;
 mod mcp_http;
 mod mcp_stdio;
+mod permission_gate;
 mod private_worker;
 mod protocol_stdout;
 mod proxy;
@@ -631,7 +632,7 @@ fn main() {
             // Fail closed until a fresh helper-process probe completes. This
             // also covers a probe launch failure without letting the serving
             // process perform and cache its own negative TCC preflight.
-            serve::set_permission_gate_pending(!gate_opts.opt_out);
+            permission_gate::set_pending(!gate_opts.opt_out);
             let pip_cfg = match pip_preview::default_config_path() {
                 Some(p) => pip_preview::PipConfig::from_args_and_file(&p),
                 None => pip_preview::PipConfig::from_args(),
@@ -700,7 +701,7 @@ fn main() {
             //
             let gate_result = platform_macos::permissions::run_if_needed(gate_opts);
             if gate_result.is_ok() {
-                serve::set_permission_gate_pending(false);
+                permission_gate::set_pending(false);
             }
             if let Err(e) = gate_result {
                 eprintln!("[pincer] permissions gate: {e}");

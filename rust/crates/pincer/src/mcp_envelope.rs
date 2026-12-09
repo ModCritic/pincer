@@ -253,6 +253,8 @@ where
         tasks.spawn(async move {
             let response = if request.method.starts_with(PREFIX) {
                 typed_request(service, request).await
+            } else if let Some(refusal) = sdk.permission_gate().refuse_mcp_tool_call(&request) {
+                pincer_core::mcp_text_results::for_client(&request.method, refusal)
             } else {
                 let _guard = serial.lock().await;
                 let mut request = request;
@@ -603,8 +605,14 @@ mod tests {
     }
 
     async fn sdk() -> Arc<crate::sdk_adapter::SdkAdapter> {
-        crate::sdk_adapter::SdkAdapter::load(pincer_sdk::Pincer::create_for_host(
-            pincer_sdk::DriverHostOptions {
+        gated_sdk(crate::permission_gate::PermissionGate::process()).await
+    }
+
+    async fn gated_sdk(
+        gate: crate::permission_gate::PermissionGate,
+    ) -> Arc<crate::sdk_adapter::SdkAdapter> {
+        crate::sdk_adapter::SdkAdapter::load_with_permission_gate(
+            pincer_sdk::Pincer::create_for_host(pincer_sdk::DriverHostOptions {
                 cursor: cursor_overlay::CursorConfig {
                     enabled: false,
                     ..Default::default()
@@ -616,8 +624,9 @@ mod tests {
                 register_host_tools: None,
                 authorization_host: None,
                 activity_observer: None,
-            },
-        ))
+            }),
+            gate,
+        )
         .await
         .unwrap()
     }
@@ -756,6 +765,114 @@ mod tests {
             "queued actions must not execute"
         );
         assert_eq!(closed.load(Ordering::SeqCst), 1);
+        client.write.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+        sdk.shutdown().await.unwrap();
+    }
+
+    /// Counts the tool calls that reach the executor.
+    struct CountingCalls(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl DriverEnvelopeExecutor for CountingCalls {
+        async fn metadata(&self) -> Result<Value, DriverError> {
+            Ok(json!({"probe":true}))
+        }
+        async fn list_tools(&self) -> Result<Value, DriverError> {
+            Ok(json!({"tools":[]}))
+        }
+        async fn call(&self, _: String, _: Value) -> Result<Value, DriverError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"content":[],"isError":false}))
+        }
+        fn close(&self) {}
+    }
+
+    fn operation(id: &str, operation: &str) -> Value {
+        let mut envelope = envelope(id);
+        envelope["operation"] = json!(operation);
+        if operation == "call" {
+            envelope["name"] = json!("get_screen_size");
+            envelope["arguments"] = json!({});
+        }
+        envelope
+    }
+
+    fn session_labels(sdk: &crate::sdk_adapter::SdkAdapter) -> Vec<String> {
+        sdk.operator_sessions_json()["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|session| session["session"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// While the macOS permission gate is pending, an envelope stream refuses
+    /// legacy `tools/call` and `call` exchanges the way the daemon socket does
+    /// and runs nothing; requests that run no tool still answer. A refused
+    /// exchange stays out of the receiver's ledger, so the same request id
+    /// runs once the gate clears.
+    #[tokio::test]
+    async fn stream_tool_calls_wait_for_the_permission_gate() {
+        let _guard = crate::test_runtime_lock().lock().await;
+        let gate = crate::permission_gate::PermissionGate::for_test(true);
+        let sdk = gated_sdk(gate).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let service = Service::for_test_gated(
+            Arc::new(move || {
+                Ok((
+                    DriverEnvelopeReceiver::new(Arc::new(CountingCalls(counter.clone()))),
+                    "synthetic-session".into(),
+                ))
+            }),
+            gate,
+        );
+        let (mut client, task) = start(sdk.clone(), service);
+        let start_session =
+            json!({"name": "start_session", "arguments": {"session": "envelope-gate-test"}});
+
+        client.send(2, "tools/call", start_session.clone()).await;
+        let refused = client.receive().await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert_eq!(
+            refused["result"]["content"][0]["text"],
+            crate::permission_gate::REFUSAL
+        );
+        assert_eq!(refused["result"]["structuredContent"]["exit_code"], 75);
+        assert!(!session_labels(&sdk).contains(&"envelope-gate-test".to_owned()));
+
+        let connection = client.open().await;
+        let mut params = connection.clone();
+        params["envelope"] = operation("gated-call", "call");
+        client
+            .send(3, &format!("{PREFIX}exchange"), params.clone())
+            .await;
+        let refused = client.receive().await["result"].clone();
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["request_id"], "gated-call");
+        assert_eq!(refused["error_code"], crate::permission_gate::ERROR_CODE);
+        assert_eq!(refused["error"], crate::permission_gate::REFUSAL);
+        assert_eq!(refused["completion_known"], true);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "a call ran while pending");
+
+        for (id, kind) in [(4, "metadata"), (5, "list")] {
+            let mut inventory = connection.clone();
+            inventory["envelope"] = operation(kind, kind);
+            client
+                .send(id, &format!("{PREFIX}exchange"), inventory)
+                .await;
+            assert_eq!(client.receive().await["result"]["ok"], true, "{kind}");
+        }
+
+        gate.set_pending(false);
+        client.send(6, &format!("{PREFIX}exchange"), params).await;
+        assert_eq!(client.receive().await["result"]["ok"], true);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        client.send(7, "tools/call", start_session).await;
+        let ran = client.receive().await;
+        assert_ne!(ran["result"]["isError"], true, "{ran}");
+        assert!(session_labels(&sdk).contains(&"envelope-gate-test".to_owned()));
+
         client.write.shutdown().await.unwrap();
         task.await.unwrap().unwrap();
         sdk.shutdown().await.unwrap();

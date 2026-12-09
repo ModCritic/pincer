@@ -465,7 +465,7 @@ async fn invoke_daemon_tool(
     sdk: &std::sync::Arc<crate::sdk_adapter::SdkAdapter>,
     req: DaemonRequest,
 ) -> DaemonResponse {
-    if let Some(response) = permission_gate_pending_response(&req) {
+    if let Some(response) = permission_gate_refusal(sdk.permission_gate()) {
         return response;
     }
     let observation_transport = daemon_observation_transport(&req);
@@ -912,36 +912,15 @@ where
     false
 }
 
-static PERMISSION_GATE_PENDING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-// Only the macOS first-launch gate sets it; elsewhere it stays false.
-#[cfg(target_os = "macos")]
-/// Mark whether the macOS first-launch gate is still waiting for TCC grants.
-/// The daemon socket and lifecycle diagnostics remain reachable, but tool calls
-/// are rejected before execution until fresh child-process probes confirm grants.
-pub fn set_permission_gate_pending(pending: bool) {
-    PERMISSION_GATE_PENDING.store(pending, std::sync::atomic::Ordering::Release);
-}
-
-fn permission_gate_pending_response(request: &DaemonRequest) -> Option<DaemonResponse> {
-    permission_gate_response_for_state(
-        request,
-        PERMISSION_GATE_PENDING.load(std::sync::atomic::Ordering::Acquire),
-    )
-}
-
-fn permission_gate_response_for_state(
-    _request: &DaemonRequest,
-    pending: bool,
-) -> Option<DaemonResponse> {
-    if !pending {
-        return None;
-    }
-    Some(DaemonResponse::err(
-        "permissions_pending: macOS Accessibility or Screen Recording permission is still pending; no action started, retry after the permission gate completes",
-        75,
-    ))
+/// The socket's answer to a tool call while `gate` is pending
+/// (see [`crate::permission_gate`]).
+fn permission_gate_refusal(gate: crate::permission_gate::PermissionGate) -> Option<DaemonResponse> {
+    gate.pending().then(|| {
+        DaemonResponse::err(
+            crate::permission_gate::REFUSAL,
+            crate::permission_gate::EXIT_CODE,
+        )
+    })
 }
 
 fn daemon_metadata_response() -> DaemonResponse {
@@ -1598,6 +1577,13 @@ async fn run_serve_with_signals(
                             }
                             "trusted_session_call" => {
                                 let resp = match trusted_session.as_ref() {
+                                    // Only embedded mode reaches a trusted
+                                    // session, and embedded mode turns the
+                                    // gate off, so this refuses nothing today.
+                                    Some(_) if reg.permission_gate().pending() => DaemonResponse::err(
+                                        crate::permission_gate::REFUSAL,
+                                        crate::permission_gate::EXIT_CODE,
+                                    ),
                                     Some(connection) => {
                                         let name = req.name.unwrap_or_default();
                                         let arguments = req.args.unwrap_or_else(|| {
@@ -2399,6 +2385,13 @@ pub async fn run_serve(
                             }
                             "trusted_session_call" => {
                                 let resp = match trusted_session.as_ref() {
+                                    // Only embedded mode reaches a trusted
+                                    // session, and embedded mode turns the
+                                    // gate off, so this refuses nothing today.
+                                    Some(_) if reg.permission_gate().pending() => DaemonResponse::err(
+                                        crate::permission_gate::REFUSAL,
+                                        crate::permission_gate::EXIT_CODE,
+                                    ),
                                     Some(connection) => {
                                         let name = req.name.unwrap_or_default();
                                         let arguments = req.args.unwrap_or_else(|| {
@@ -3447,23 +3440,13 @@ mod gate_tests {
 
 #[cfg(test)]
 mod permission_gate_routing_tests {
-    use super::{permission_gate_response_for_state, DaemonRequest};
-
-    fn call(name: &str) -> DaemonRequest {
-        DaemonRequest {
-            method: "call".into(),
-            name: Some(name.into()),
-            args: Some(serde_json::json!({})),
-            session_id: None,
-            observation_origin: None,
-            client_kind: None,
-        }
-    }
+    use super::permission_gate_refusal;
+    use crate::permission_gate::PermissionGate;
 
     #[test]
-    fn pending_gate_rejects_desktop_calls_with_typed_retry() {
-        let response = permission_gate_response_for_state(&call("list_windows"), true)
-            .expect("pending gate must reject desktop calls");
+    fn pending_gate_rejects_calls_with_typed_retry() {
+        let response = permission_gate_refusal(PermissionGate::for_test(true))
+            .expect("pending gate must reject calls");
         assert!(!response.ok);
         assert!(response
             .error
@@ -3474,8 +3457,10 @@ mod permission_gate_routing_tests {
 
     #[test]
     fn calls_resume_only_after_the_gate_completes() {
-        assert!(permission_gate_response_for_state(&call("check_permissions"), true).is_some());
-        assert!(permission_gate_response_for_state(&call("list_windows"), false).is_none());
+        let gate = PermissionGate::for_test(true);
+        assert!(permission_gate_refusal(gate).is_some());
+        gate.set_pending(false);
+        assert!(permission_gate_refusal(gate).is_none());
     }
 }
 
