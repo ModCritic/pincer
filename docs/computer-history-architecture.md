@@ -109,10 +109,11 @@ The implementation must extend current source-of-truth contracts:
 - [`pincer/src/cli.rs`](../rust/crates/pincer/src/cli.rs) preserves the
   verified installed product, namespace, permission mode, grants, compatibility
   mode, socket, and history admission across daemon relaunch on each platform.
-- Upstream's `scripts/uninstall.sh` and `scripts/uninstall.ps1`, which this
-  fork removed, preserve history during a normal uninstall and perform exact
-  installed-helper cryptographic purge before package removal when purge is
-  explicit.
+- [`scripts/uninstall-local.sh`](../scripts/uninstall-local.sh) and
+  [`scripts/uninstall-local.ps1`](../scripts/uninstall-local.ps1) run the
+  installed helper's exact-namespace cryptographic purge before they remove the
+  package. Upstream's `uninstall.sh` and `uninstall.ps1` were removed from this
+  fork.
 - [`pincer-core/src/authorization.rs`](../rust/crates/pincer-core/src/authorization.rs), [`pincer-core/src/policy.rs`](../rust/crates/pincer-core/src/policy.rs), and [`pincer-core/src/session_manifest.rs`](../rust/crates/pincer-core/src/session_manifest.rs) are authoritative for the Preview 0 read-only history operations and remain the stable seam for a later NVIDIA OpenShell adapter.
 - [`pincer/src/bundle.rs`](../rust/crates/pincer/src/bundle.rs) is authoritative for release/local namespace separation and default state paths.
 
@@ -475,10 +476,19 @@ Windows: %LOCALAPPDATA%\{pincer|pincer-local}\computer-history\
 Linux:   ${XDG_STATE_HOME:-~/.local/state}/{pincer|pincer-local}/computer-history/
 ```
 
-Preview 0 does not expose a file-root override. Production capture and purge
-are confined to the platform-derived root for the exact product namespace.
-Tests isolate storage by constructing `HistoryConfig` directly or by using an
-isolated native user-state root. A new or empty root receives a Pincer History
+Preview 0 has one file-root override. When `PINCER_HOME` is set and not
+empty, capture, `admission.json` and purge use `$PINCER_HOME/computer-history`
+instead (`history_root()` in `pincer/src/history_runtime.rs`). Testkit-owned
+daemons set it so they never read the developer's installed state, which on
+Windows cannot be isolated by moving `LOCALAPPDATA` (see `rust/README.md`).
+Data is not migrated between the two locations. The override path has no
+namespace component, so release and local-development builds that share one
+`PINCER_HOME` share one history folder: each one's enable fails on the other's
+chunks with `history_key_unavailable`, and a purge for either namespace deletes
+every chunk in it. Without the override, production capture and purge are
+confined to the platform-derived root for the exact product namespace.
+Tests isolate storage by constructing `HistoryConfig` directly, by using an
+isolated native user-state root, or by setting a temporary `PINCER_HOME`. A new or empty root receives a Pincer History
 ownership marker. Preview builds created before this marker existed were never
 publicly released and are not auto-adopted: any non-empty unmarked or malformed
 root, symlinked root or managed entry, Windows reparse point, or unexpected
@@ -582,7 +592,11 @@ requests to a daemon-private method. The daemon authenticates the same-user
 Unix-socket or named-pipe peer, resolves its executable from the kernel-reported
 peer PID, and requires the exact helper inside the verified installed product.
 macOS release admission additionally pins the upstream Cua signing team and Apple
-code-signing trust anchor. Caller-declared direct-CLI routing fields remain
+code-signing trust anchor. That team (`YCK386LBJ7`) never signs this fork's
+`io.github.modcritic.pincer` bundle id, and the fork has no Developer ID team
+of its own, so no release-namespace build can be admitted on macOS today.
+`pincer-local` builds skip the team check but still need a certificate-backed
+signature. Caller-declared direct-CLI routing fields remain
 defense in depth and cannot authenticate an arbitrary same-user process:
 
 ```text
@@ -640,29 +654,52 @@ authorization check.
 
 ### Uninstall, reinstall, and purge
 
-Normal uninstall preserves encrypted history files, the enabled and preview-admission preferences, and the exact namespace's native credential. The uninstaller must say that these data remain and name the explicit purge command. A later compatible reinstall can reopen the store; local-development and release installs still cannot access each other's namespace.
+Uninstalling always purges history; it is a cryptographic deletion, not only
+file cleanup. This fork ships no release uninstaller. Its local uninstallers,
+`scripts/uninstall-local.sh` (macOS and Linux) and `scripts/uninstall-local.ps1`
+(Windows), stop the autostart service and the daemon and then, before they
+remove any of the product, run the installed helper's
+`pincer-local history purge-offline --yes`. That command is hidden from help
+and runs only as the exact executable of the verified installed product, so the
+helper must still be on disk. It:
 
-`uninstall --purge` is a cryptographic deletion operation, not only file cleanup. Before removing the history directory, the uninstaller must use a packaged offline lifecycle helper to:
+1. waits up to 5 seconds for `writer.lock`, so that no writer for the exact
+   namespace remains active, and fails if one still holds it;
+2. enumerates key references only within that namespace's exact native
+   credential service;
+3. destroys the namespace root-key item, including an orphaned item that no
+   chunk references any more;
+4. enumerates again and requires that none remain; and
+5. only then removes the recognized chunk files and then `state.json` and
+   `admission.json`.
 
-1. stop the daemon and prove that no writer for the exact namespace remains active;
-2. enumerate opaque key references only within that namespace's exact native credential service;
-3. destroy and verify absence of the exact namespace root-key item, including an orphaned item no longer referenced by readable store metadata;
-4. verify that every enumerated key can no longer be loaded; and
-5. only after key absence is verified, remove recognized history files and then the enabled/admission lifecycle state.
+The uninstaller then removes the empty history folder. If the purge fails while
+history files remain, or the helper is missing, the uninstaller stops with an
+error before it removes anything else, so running it again retries the purge.
+If no history files exist, a failed purge does not stop the uninstall (an
+ad-hoc signed macOS build cannot pass the helper's check); the uninstaller
+names the credential item that may remain. A reinstall after an uninstall
+starts with no history and a new key. The installers replace the package in
+place and never touch the history root or key, so installing over an existing
+install keeps history readable and appendable.
 
-The Unix uninstaller rejects a process-wide root invocation. Every uninstaller
-must run as the interactive login user so the helper resolves that user's home
-or local-app-data directory and native credential store; the macOS script may
-elevate only the exact protected app-bundle removal after cryptographic purge
-succeeds.
+The purge never performs broad credential-store deletion and never touches the
+other release/local-development namespace. If enumeration, destruction, or
+verification fails, the helper reports `history_purge_incomplete`, leaves the
+history files and lifecycle state needed to retry, and does not claim that
+history was purged. Retained copied ciphertext is expected to become unreadable
+after successful key destruction, subject to the physical-erasure limits
+stated above.
 
-The purge path never performs broad credential-store deletion and never
-touches the other release/local-development namespace. If enumeration,
-destruction, or verification fails, it reports `history_purge_incomplete`,
-preserves the history directory and lifecycle state needed to retry, and does
-not claim that history was purged. Retained copied ciphertext is expected to
-become unreadable after successful key destruction, subject to the
-physical-erasure limits stated above.
+The uninstallers must run as the interactive login user, so the helper resolves
+that user's home or local-app-data directory and native credential store. The
+Unix uninstaller must reject a process-wide root invocation; that is not built
+yet, and under `sudo` it would purge root's namespace instead of the user's. On
+macOS the only elevated step is the app-bundle removal, which comes after the
+purge. The Windows script re-runs itself elevated when the autostart task
+exists or the daemon is running. For an administrator that keeps the same
+account; a standard user who elevates with another account's credentials would
+purge that account's namespace instead.
 
 ### Preview 0 launch gate
 
@@ -679,10 +716,10 @@ Preview 0 may launch on a platform only when all of these requirements pass:
 4. Retention, quota, queue saturation, writer failure, corrupt-record handling,
    pause, resume, and restart behavior remain bounded and never change the
    originating computer-action result.
-5. Normal uninstall, compatible reinstall, upgrade, and rollback preserve the
-   encrypted store. Explicit deletion and purge destroy only the selected
-   namespace, verify key absence, and never report success while retained
-   ciphertext remains decryptable.
+5. Compatible reinstall over an existing install, upgrade, and rollback
+   preserve the encrypted store. Deletion and the uninstall purge destroy only
+   the selected namespace, verify key absence, and never report success while
+   retained ciphertext remains decryptable.
 6. Local CLI and agent reads use the existing authenticated authorization path.
    History content, query fields, identifiers, counts, and results remain absent
    from product telemetry.
@@ -913,7 +950,7 @@ platform qualifies.
 - Preview 1 preserves the Pincer History Profile or performs an explicit encrypted-to-encrypted migration that verifies record counts and authentication before switching formats.
 - The Beta vault reads supported earlier schemas or runs an explicit migration; it never silently drops unsupported records.
 - Disabling the feature leaves data intact. Deletion is a separate explicit operation.
-- Normal uninstall also leaves encrypted data, preferences, and namespace-scoped keys intact; only explicit purge performs key destruction and file cleanup.
+- Uninstall runs the exact-namespace purge: it destroys the namespace key and then removes the encrypted data and preferences.
 
 ## Security, privacy, and telemetry
 
@@ -1017,8 +1054,8 @@ Deferred. Bounded authenticated-record scanning is sufficient while the experime
 - Add persisted preview admission, verified installed-app relaunch, admission-aware auto-launch, and private CLI control methods.
 - Add enable, disable, pause, resume, status, list, show, flush, and deletion.
 - Add `history_status` and `history_query` as distinct read-only tools with `history.status` and `history.query` capabilities, existing-permission-system enforcement, bounded responses, and encrypted access auditing.
-- Integrate normal-uninstall preservation and exact-namespace offline purge with
-  the packaged Unix and Windows uninstallers.
+- Integrate the exact-namespace offline purge with the Unix and Windows
+  uninstallers, which purge on every uninstall.
 - Add focused native feature-on smoke coverage, including disk-content
   inspection and native-credential-unavailable refusal.
 - Document enable, disable, preservation, deletion, purge, and recovery behavior.
@@ -1105,7 +1142,7 @@ Deferred. Bounded authenticated-record scanning is sufficient while the experime
 - installed auto-launch restores preview admission without conflating it with enabled state and refuses a mismatched source, namespace, version, or signing identity during the enable relaunch;
 - retention and quota cleanup remain bounded and never fall back to plaintext or unbounded growth;
 - local and release installs cannot read, decrypt, or mutate each other's default stores;
-- normal uninstall preserves history and permits a compatible reinstall to decrypt and append;
+- installing over an existing install keeps history decryptable and appendable, and uninstall purges it;
 - purge stops writers, destroys all exact-namespace keys including orphans, leaves the other namespace untouched, and makes a copied ciphertext fixture undecryptable;
 - an injected key-destruction failure leaves retryable history state and produces `history_purge_incomplete` rather than a success result.
 
@@ -1115,7 +1152,7 @@ Deferred. Bounded authenticated-record scanning is sufficient while the experime
   actions on each supported platform.
 - Inspect both decrypted fields and raw encrypted files after the smoke.
 - Verify installed lifecycle behavior, encrypted continuity across daemon
-  restart, forged-client refusal, uninstall preservation, and explicit purge.
+  restart, forged-client refusal, reinstall preservation, and the uninstall purge.
 - Measure the enabled hook and require less than 1 ms p99 added latency with no
   synchronous disk, credential-store, network, or blocking synchronization work.
 - Contract-test compositor-specific adapters and document any application
@@ -1158,7 +1195,7 @@ The architecture constraints are:
 - state honest limits for key destruction, physical deletion, hash chains, and rollback detection;
 - make installed desktop admission survive verified auto-launch without
   conflating admission with capture enablement;
-- distinguish normal uninstall preservation from exact-namespace cryptographic purge and move namespace-scoped key enumeration into the Preview 0 provider contract;
+- make uninstall an exact-namespace cryptographic purge and move namespace-scoped key enumeration into the Preview 0 provider contract;
 - verify native packages independently, including upgrade, rollback refusal,
   purge, and applicable platform-integrity checks;
 - document Preview 0 disclosures, review dependency licenses and advisories,
