@@ -4956,33 +4956,14 @@ impl Tool for TypeTextTool {
                 })
                 .await
                 .unwrap_or("pending");
-                // SURFACE-AWARE VERIFICATION (mirrors macOS type_text). On
-                // Electron/Chromium web inputs the UIA layer accepts a
-                // `ValuePattern.SetValue` and echoes it straight back through
-                // `ValuePattern.CurrentValue` while the renderer/DOM never observes
-                // it — so a read-back "confirm" is a shim echo, not ground truth
-                // (the Windows analogue of the Slack-search AX false-confirm).
-                // Refuse to claim verified there: the screenshot is the only truth
-                // and the next rung is the element px action. Probe ONLY when it
-                // would otherwise confirm via the UIA value path, so native UIA
-                // types (WPF / WinForms / UWP / XAML) pay nothing. The signal is
-                // the window class — Chromium and every Electron host expose
-                // `Chrome_WidgetWin_*` (see `is_chromium_target_window`).
-                let ax_echo_surface =
-                    verify == "confirmed" && crate::input::is_chromium_target_window(hwnd);
-                let verified = verify == "confirmed" && !ax_echo_surface;
+                // macOS and Linux distrust a confirmed read-back on a web
+                // surface, where the accessibility layer can echo a write the
+                // renderer never saw. A window `is_chromium_target_window`
+                // matches never gets here: foreground typing returned above, and
+                // the background TextInput refusal returns first for it.
+                let verified = verify == "confirmed";
                 let (mark, note) = if verified {
                     ("✅ Wrote", String::new())
-                } else if ax_echo_surface {
-                    (
-                        "📨 Sent (unverified)",
-                        " — Electron/web surface: the UIA layer accepts and echoes the \
-                      write but the renderer may not have observed it, so the driver \
-                      cannot confirm via UIA. Verify via the screenshot; if it didn't \
-                      land, re-type with the px form (pass x,y to pixel-focus the \
-                      field)."
-                            .to_string(),
-                    )
                 } else {
                     (
                         "📨 Accepted (verification pending)",
@@ -4994,27 +4975,7 @@ impl Tool for TypeTextTool {
                     "{mark} {text_len} char(s) on pid {raw_pid} via UIA ValuePattern \
                      (element_index=[{idx}]; verify: {verify}).{note}"
                 ))
-                .with_structured({
-                    // `effect` mirrors the UIA read-back: a TRUSTED positive
-                    // read-back is "confirmed"; a deferred provider or an Electron UIA echo
-                    // that we refuse to trust is "unverifiable". Only the echo
-                    // recommends pixel escalation.
-                    let mut s = value_write_structured_result(text_len, verify, verified);
-                    if ax_echo_surface {
-                        // Electron UIA echo → the element px action is the next rung,
-                        // not foreground (it's a renderer-focus problem, not an
-                        // activation one).
-                        s["escalation"] = serde_json::json!({
-                            "recommended": "px",
-                            "reason": "Electron/web surface — the UIA write was echoed \
-                                       but the renderer may not have observed it. \
-                                       Confirm via the screenshot; if it didn't land, \
-                                       re-type with the element px action (pass x,y to \
-                                       pixel-focus the field, then type)."
-                        });
-                    }
-                    s
-                });
+                .with_structured(value_write_structured_result(text_len, verify, verified));
             }
             // ValuePattern unavailable → fall through to the WM_CHAR path.
         }
@@ -6673,56 +6634,6 @@ impl Tool for ScrollTool {
 // `GetWindowStateTool` — that's where the actual screenshot machinery
 // lives now.
 
-/// Added for #1984 so `DoubleClickTool` / `RightClickTool` gestures on
-/// Chromium/Electron windows would not reach `post_click_screen`. When `hwnd`
-/// is a Chromium window, sends `count` clicks of `button` at screen `(sx, sy)`
-/// through `send_click_synthesized` (SendInput after a brief no-activate
-/// z-order raise and cursor move, both restored), starts the async foreground
-/// restore, and returns `Some(result)`. Returns `None` for other targets so the
-/// caller proceeds to its PostMessage path.
-///
-/// Its four call sites cannot run it for a Chromium window: each is reached
-/// only in background mode after the `would_be_silently_dropped(MouseClick)`
-/// injection branch, which returns for every Chromium window, and foreground
-/// mode returns earlier. Chromium double and right clicks in those tools go
-/// through pen injection (background) or `send_click_synthesized_active_mods`
-/// (foreground), as in `ClickTool`.
-async fn chromium_click_short_circuit(
-    hwnd: u64,
-    sx: i32,
-    sy: i32,
-    count: usize,
-    button: &str,
-    pid: u32,
-    gesture: &str,
-) -> Option<ToolResult> {
-    let is_chromium =
-        tokio::task::spawn_blocking(move || crate::input::is_chromium_target_window(hwnd))
-            .await
-            .unwrap_or(false);
-    if !is_chromium {
-        return None;
-    }
-    // Capture the pre-click foreground so the poller can restore it even if
-    // Chromium re-activates itself from a renderer-side handler (same pattern
-    // and rationale as the ClickTool Chromium branch).
-    let prev_fg_addr =
-        unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize };
-    let button_owned = button.to_string();
-    let send_result = tokio::task::spawn_blocking(move || {
-        crate::input::send_click_synthesized(hwnd, sx, sy, count, &button_owned)
-    })
-    .await;
-    tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
-    Some(match send_result {
-        Ok(Ok(())) => ToolResult::text(format!(
-            "✅ Sent {gesture} via SendInput to pid {pid} at screen ({sx},{sy}) (Chromium target)."
-        )),
-        Ok(Err(e)) => ToolResult::error(e.to_string()),
-        Err(e) => ToolResult::error(format!("Task error: {e}")),
-    })
-}
-
 /// Fire UIA `InvokePattern.Invoke()` `count` times (min 2) in rapid succession
 /// on a cached WinUI3 element. Two rapid Invokes land within the system
 /// double-click time, so a Button's Click handler folds them into a
@@ -7061,12 +6972,6 @@ impl Tool for DoubleClickTool {
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
-            // Chromium/Electron drop PostMessage clicks (#1984); this never fires for them, see chromium_click_short_circuit.
-            if let Some(r) =
-                chromium_click_short_circuit(hwnd, cx, cy, 2, "left", pid, "double-click").await
-            {
-                return r;
-            }
             let result = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
                 move || -> anyhow::Result<String> {
@@ -7183,12 +7088,6 @@ impl Tool for DoubleClickTool {
                 };
             }
             let (xi, yi) = (px as i32, py as i32);
-            // Chromium/Electron drop PostMessage clicks (#1984); this never fires for them, see chromium_click_short_circuit.
-            if let Some(r) =
-                chromium_click_short_circuit(hwnd, sx_i, sy_i, 2, "left", pid, "double-click").await
-            {
-                return r;
-            }
             let result = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
@@ -7422,12 +7321,6 @@ impl Tool for RightClickTool {
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
-            // Chromium/Electron drop PostMessage clicks (#1984); this never fires for them, see chromium_click_short_circuit.
-            if let Some(r) =
-                chromium_click_short_circuit(hwnd, cx, cy, 1, "right", pid, "right-click").await
-            {
-                return r;
-            }
             let result = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
                 move || -> anyhow::Result<String> {
@@ -7541,12 +7434,6 @@ impl Tool for RightClickTool {
                 };
             }
             let (xi, yi) = (px as i32, py as i32);
-            // Chromium/Electron drop PostMessage clicks (#1984); this never fires for them, see chromium_click_short_circuit.
-            if let Some(r) =
-                chromium_click_short_circuit(hwnd, sx_i, sy_i, 1, "right", pid, "right-click").await
-            {
-                return r;
-            }
             let result = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
