@@ -1012,15 +1012,19 @@ impl HistoryManager {
         if slot.is_some() {
             return Ok(());
         }
-        self.ensure_session_id_key()?;
         let writer_lease = WriterLease::acquire(&self.config.root)?;
         prune_expired_chunks(&self.config.root, self.config.retention_days)?;
+        // Read the existing chunks before anything may create a key. Reading
+        // uses KeyProvider::load, which reports a missing item as
+        // key_unavailable. Creating first would store a replacement key over
+        // the old stream and then fail on its chunks as storage_corrupt.
         let existing = HistoryStore::read_all(
             &self.config.root,
             &self.config.namespace,
             self.key_provider.as_ref(),
             self.config.quota_bytes,
         )?;
+        self.ensure_session_id_key()?;
         let max_sequence = existing
             .iter()
             .map(|event| event.data.sequence)
@@ -3351,6 +3355,42 @@ mod tests {
         drop(writer_guard);
         join.join().unwrap();
         assert!(manager.status().dropped_events > 0);
+    }
+
+    #[test]
+    fn a_missing_key_is_never_replaced_over_existing_chunks() {
+        let temp = tempfile::tempdir().unwrap();
+        let keys = Arc::new(MemoryKeyProvider::default());
+        let manager = HistoryManager::new(config(temp.path()), keys.clone(), None);
+        manager.enable().unwrap();
+        // Dropping without disable keeps enabled: true on disk, so the next
+        // manager starts the writer itself, as a restarted daemon does.
+        drop(manager);
+        let chunks = history_chunk_paths(temp.path()).unwrap().len();
+        assert!(chunks > 0);
+        // The credential-store item is gone, for example after a Keychain
+        // reset, while the encrypted chunks remain.
+        keys.keys.lock().unwrap().clear();
+
+        let restarted = HistoryManager::new(config(temp.path()), keys.clone(), None);
+        let status = restarted.status();
+        assert!(!status.enabled);
+        assert_eq!(status.health, HistoryHealthCategory::KeyUnavailable);
+        assert!(keys.references("test").unwrap().is_empty());
+
+        assert_eq!(
+            restarted.enable().unwrap_err().category,
+            HistoryHealthCategory::KeyUnavailable
+        );
+        assert!(keys.references("test").unwrap().is_empty());
+        assert_eq!(history_chunk_paths(temp.path()).unwrap().len(), chunks);
+
+        // Delete clears the unreadable chunks, and only then may enable
+        // create a new key.
+        restarted.delete_all().unwrap();
+        assert!(history_chunk_paths(temp.path()).unwrap().is_empty());
+        assert!(restarted.enable().unwrap().enabled);
+        assert_eq!(keys.references("test").unwrap().len(), 1);
     }
 
     #[test]
