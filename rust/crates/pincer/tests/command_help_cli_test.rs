@@ -131,3 +131,17 @@ fn help_describes_what_linux_does() {
         .to_owned();
     assert!(autostart.contains("Linux"), "{autostart}");
 }
+
+/// `history flush` appends a flush record and syncs the open chunk to disk.
+/// It does not seal, close or rotate the chunk, so the help must not say so.
+#[test]
+fn history_flush_help_describes_a_sync_not_a_seal() {
+    let home = tempfile::tempdir().expect("temp home");
+    let history = help(home.path(), &["history", "--help"]);
+    let flush = help(home.path(), &["history", "flush", "--help"]);
+    for text in [&history, &flush] {
+        assert!(!text.to_lowercase().contains("seal"), "{text}");
+    }
+    assert!(flush.contains("sync"), "{flush}");
+    assert!(flush.contains("stays open"), "{flush}");
+}

@@ -3915,7 +3915,7 @@ fn cli_docs_literal() -> serde_json::Value {
                     {"name": "pause", "abstract": "Pause recording without turning the preview off.", "discussion": "", "arguments": [], "options": [], "flags": [], "subcommands": []},
                     {"name": "resume", "abstract": "Resume recording after pause.", "discussion": "", "arguments": [], "options": [], "flags": [], "subcommands": []},
                     {"name": "status", "abstract": "Print the Computer History state. The default subcommand.", "discussion": "", "arguments": [], "options": [], "flags": [{"name":"json","short_name":null,"help":"Emit machine-readable output.","default_value":false}], "subcommands": []},
-                    {"name": "flush", "abstract": "Seal the current chunk to disk now.", "discussion": "", "arguments": [], "options": [], "flags": [], "subcommands": []},
+                    {"name": "flush", "abstract": "Record a flush event and sync the current chunk to disk now; the chunk stays open.", "discussion": "", "arguments": [], "options": [], "flags": [], "subcommands": []},
                     {"name": "list", "abstract": "List recent metadata-only events.", "discussion": "", "arguments": [{"name": "limit", "help": "Most events to print.", "type": "Number", "is_optional": true}], "options": [], "flags": [{"name":"json","short_name":null,"help":"Emit machine-readable output.","default_value":false}], "subcommands": []},
                     {"name": "show", "abstract": "Print one event by its sequence number.", "discussion": "", "arguments": [{"name": "sequence", "help": "Event sequence number.", "type": "Number", "is_optional": false}], "options": [], "flags": [{"name":"json","short_name":null,"help":"Emit machine-readable output.","default_value":false}], "subcommands": []},
                     {"name": "delete", "abstract": "Delete the encrypted chunks and their native credential-store key. Needs --yes.", "discussion": "", "arguments": [], "options": [], "flags": [{"name":"yes","short_name":null,"help":"Confirm irreversible deletion of encrypted chunks and their native credential-store key.","default_value":false}], "subcommands": []}
@@ -4152,7 +4152,7 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
     ("history pause", &[("pincer history pause", "Pause recording")]),
     ("history resume", &[("pincer history resume", "Resume recording")]),
     ("history status", &[("pincer history status --json", "Print the state as JSON")]),
-    ("history flush", &[("pincer history flush", "Seal the current chunk now")]),
+    ("history flush", &[("pincer history flush", "Sync recorded events to disk now")]),
     ("history list", &[("pincer history list 20", "List the 20 most recent events")]),
     ("history show", &[("pincer history show 42 --json", "Print event 42 as JSON")]),
     ("history delete", &[("pincer history delete --yes", "Delete every recorded chunk and its key")]),
