@@ -17,6 +17,14 @@ def _executable(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
+def _isolated_env(home: Path) -> dict[str, str]:
+    """The caller's environment with every state location the script reads moved into home."""
+    env = os.environ.copy()
+    env.pop("PINCER_HOME", None)
+    env.update({"HOME": str(home), "XDG_STATE_HOME": str(home / ".local/state")})
+    return env
+
+
 def test_unix_local_uninstall_removes_owned_links_and_preserves_release(tmp_path: Path) -> None:
     home = tmp_path / "home"
     fake_bin = tmp_path / "fake-bin"
@@ -70,10 +78,9 @@ def test_unix_local_uninstall_removes_owned_links_and_preserves_release(tmp_path
         encoding="utf-8",
     )
 
-    env = os.environ.copy()
+    env = _isolated_env(home)
     env.update(
         {
-            "HOME": str(home),
             "PATH": f"{fake_bin}:/usr/bin:/bin",
             "PINCER_LOCAL_HOME": str(local_home),
             "PINCER_LOCAL_INSTALL_DIR": str(local_bin),
@@ -114,8 +121,8 @@ def test_unix_local_uninstall_keeps_shared_skill_link_owned_by_release(tmp_path:
     _executable(fake_bin / "uname", "printf 'Linux\\n'")
     _executable(fake_bin / "pkill", "exit 0")
 
-    env = os.environ.copy()
-    env.update({"HOME": str(home), "PATH": f"{fake_bin}:/usr/bin:/bin"})
+    env = _isolated_env(home)
+    env["PATH"] = f"{fake_bin}:/usr/bin:/bin"
     result = subprocess.run(
         ["/bin/bash", str(UNINSTALL_LOCAL), "--force", "--keep-tcc"],
         cwd=REPO_ROOT,
@@ -156,6 +163,8 @@ def test_local_uninstall_contract_is_explicit_on_both_platforms() -> None:
     assert 'rm -rf "$HOME_DIR"' not in unix
     assert "--validate-only" in unix
     assert "$ValidateOnly" in windows
+    assert "history purge-offline --yes" in unix
+    assert "history purge-offline --yes" in windows
     for token in (
         ".telemetry_identity.lock",
         ".telemetry_lifecycle.lock",
@@ -186,3 +195,130 @@ def test_unix_local_uninstall_rejects_release_home_override(tmp_path: Path) -> N
     assert result.returncode == 2
     assert "release-owned local home" in result.stderr
 
+
+
+HISTORY_HELPER = """\
+echo "$*" >> "$FAKE_CALLS"
+if [ "$*" = "history purge-offline --yes" ]; then
+    if [ -L "$FAKE_CLI_LINK" ]; then echo cli-present >> "$FAKE_CALLS"; fi
+    if [ "${FAKE_PURGE_EXIT:-0}" != 0 ]; then
+        echo "history_purge_incomplete: KeyLocked" >&2
+        exit "$FAKE_PURGE_EXIT"
+    fi
+    rm -f "$FAKE_HISTORY_ROOT"/chunks/*.cborseq "$FAKE_HISTORY_ROOT"/state.json \\
+        "$FAKE_HISTORY_ROOT"/admission.json
+    exit 0
+fi
+exit 1
+"""
+
+
+def _history_install(tmp_path: Path, *, helper: bool = True, history: bool = True):
+    """A local install with an installed helper and a Computer History root."""
+    home = tmp_path / "home"
+    fake_bin = tmp_path / "fake-bin"
+    local_home = home / ".pincer-local"
+    local_bin = home / ".local/bin"
+    history_root = home / ".local/state/pincer-local/computer-history"
+    for path in (fake_bin, local_bin):
+        path.mkdir(parents=True, exist_ok=True)
+    package = local_home / "packages/current/pincer-local"
+    if helper:
+        _executable(package, HISTORY_HELPER)
+    else:
+        package.parent.mkdir(parents=True)
+    local_cli = local_bin / "pincer-local"
+    local_cli.symlink_to(package)
+    if history:
+        (history_root / "chunks").mkdir(parents=True)
+        (history_root / ".pincer-history-root-v1").write_text("pincer-history-root-v1\n")
+        (history_root / "writer.lock").write_text("")
+        (history_root / "state.json").write_text('{"enabled":true,"paused":false}')
+        (history_root / "chunks/0123.cborseq").write_bytes(b"ciphertext")
+    _executable(fake_bin / "uname", "printf 'Linux\\n'")
+    _executable(fake_bin / "pkill", "exit 0")
+
+    calls = tmp_path / "helper-calls.txt"
+    env = _isolated_env(home)
+    env.update(
+        {
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "PINCER_LOCAL_HOME": str(local_home),
+            "PINCER_LOCAL_INSTALL_DIR": str(local_bin),
+            "FAKE_CALLS": str(calls),
+            "FAKE_CLI_LINK": str(local_cli),
+            "FAKE_HISTORY_ROOT": str(history_root),
+        }
+    )
+    return env, calls, local_cli, local_home, history_root
+
+
+def _uninstall(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["/bin/bash", str(UNINSTALL_LOCAL), "--force", "--keep-tcc"],
+        cwd=REPO_ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def test_unix_local_uninstall_purges_history_before_removing_the_product(tmp_path: Path) -> None:
+    env, calls, local_cli, local_home, history_root = _history_install(tmp_path)
+
+    result = _uninstall(env)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    # The daemon is asked to stop, then the helper purges while the product
+    # (here its CLI link) is still installed.
+    assert calls.read_text().splitlines() == [
+        "stop",
+        "history purge-offline --yes",
+        "cli-present",
+    ]
+    assert "purged Computer History and its key" in result.stdout
+    assert not history_root.exists()
+    assert not local_cli.is_symlink()
+    assert not local_home.exists()
+
+
+def test_unix_local_uninstall_stops_when_the_history_purge_fails(tmp_path: Path) -> None:
+    env, calls, local_cli, local_home, history_root = _history_install(tmp_path)
+    env["FAKE_PURGE_EXIT"] = "1"
+
+    result = _uninstall(env)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "could not purge Computer History" in result.stderr
+    assert "history_purge_incomplete" in result.stderr
+    # Everything a retry needs is still there.
+    assert (history_root / "chunks/0123.cborseq").exists()
+    assert local_cli.is_symlink()
+    assert (local_home / "packages/current/pincer-local").exists()
+
+
+def test_unix_local_uninstall_refuses_history_it_cannot_purge(tmp_path: Path) -> None:
+    env, calls, local_cli, local_home, history_root = _history_install(tmp_path, helper=False)
+
+    result = _uninstall(env)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "reinstall pincer-local first" in result.stderr
+    assert (history_root / "chunks/0123.cborseq").exists()
+    assert not calls.exists()
+
+
+def test_unix_local_uninstall_continues_when_no_history_files_exist(tmp_path: Path) -> None:
+    # An unverifiable helper (for example an ad-hoc signed macOS build) refuses
+    # to purge, but with no history files there is nothing to keep.
+    env, calls, local_cli, local_home, history_root = _history_install(tmp_path, history=False)
+    env["FAKE_PURGE_EXIT"] = "1"
+
+    result = _uninstall(env)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "no Computer History files to purge" in result.stdout
+    assert "io.github.modcritic.pincer.pincer-local.computer-history.v1" in result.stdout
+    assert not local_cli.is_symlink()
+    assert not local_home.exists()

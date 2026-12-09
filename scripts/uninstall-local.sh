@@ -104,6 +104,56 @@ for _daemon_bin in "$CLI_LINK" "$HOME_DIR/packages/current/pincer-local"; do
 done
 unset _daemon_bin
 
+# Purge Computer History before removing any of the product. The installed
+# helper destroys the namespace key in the Keychain or Secret Service and
+# then deletes the encrypted files. If it fails while history files remain,
+# stop here with the helper still installed, so a rerun can retry the purge.
+# HISTORY_ROOT mirrors history_root() in rust/crates/pincer/src/history_runtime.rs.
+if [[ "$OS" == "Darwin" ]]; then
+    HISTORY_HELPER="$APP_BUNDLE/Contents/MacOS/pincer-local"
+    HISTORY_ROOT="$HOME/Library/Application Support/pincer-local/computer-history"
+else
+    HISTORY_HELPER="$HOME_DIR/packages/current/pincer-local"
+    HISTORY_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/pincer-local/computer-history"
+fi
+if [[ -n "${PINCER_HOME:-}" ]]; then
+    HISTORY_ROOT="$PINCER_HOME/computer-history"
+fi
+HISTORY_KEY_SERVICE="io.github.modcritic.pincer.pincer-local.computer-history.v1"
+
+history_files_remain() {
+    [[ -d "$HISTORY_ROOT" ]] || return 1
+    # No pipe into grep -q: under pipefail an early grep exit fails the test.
+    [[ -n "$(find "$HISTORY_ROOT" -type f ! -name .pincer-history-root-v1 \
+        ! -name writer.lock -print 2>/dev/null)" ]]
+}
+
+HISTORY_PURGED=0
+if [[ -x "$HISTORY_HELPER" ]]; then
+    # A daemon started outside the autostart service is still running here.
+    "$HISTORY_HELPER" stop >/dev/null 2>&1 || true
+    if "$HISTORY_HELPER" history purge-offline --yes; then
+        HISTORY_PURGED=1
+    fi
+fi
+if [[ "$HISTORY_PURGED" == "1" ]]; then
+    # The helper leaves only its ownership marker, its lock file and the
+    # empty chunks folder.
+    rm -f "$HISTORY_ROOT/.pincer-history-root-v1" "$HISTORY_ROOT/writer.lock"
+    rmdir "$HISTORY_ROOT/chunks" "$HISTORY_ROOT" 2>/dev/null || true
+    log "purged Computer History and its key"
+elif history_files_remain; then
+    if [[ -x "$HISTORY_HELPER" ]]; then
+        echo "error: could not purge Computer History in $HISTORY_ROOT (see the message above)." >&2
+    else
+        echo "error: Computer History in $HISTORY_ROOT can only be purged by the installed helper $HISTORY_HELPER, which is missing; reinstall pincer-local first." >&2
+    fi
+    echo "error: the autostart service and daemon were stopped; the rest of pincer-local is still installed. Run this uninstaller again to retry." >&2
+    exit 1
+elif [[ -x "$HISTORY_HELPER" ]]; then
+    log "no Computer History files to purge; a Keychain or Secret Service item for service $HISTORY_KEY_SERVICE may remain"
+fi
+
 # Revoke only the local bundle's TCC rows, while LaunchServices can resolve it.
 if [[ "$OS" == "Darwin" && "$RESET_TCC" == "1" ]] && command -v tccutil >/dev/null 2>&1; then
     if [[ -d "$APP_BUNDLE" ]]; then

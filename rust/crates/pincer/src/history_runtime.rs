@@ -150,10 +150,13 @@ pub fn run_offline_purge_if_requested() -> Option<i32> {
         return Some(1);
     }
     let provider = platform_key_provider();
+    // The uninstallers stop the daemon just before this; give it time to
+    // exit and release writer.lock.
     match pincer_core::history::purge_offline(
         &history_root(),
         crate::bundle::state_namespace(),
         provider.as_ref(),
+        std::time::Duration::from_secs(5),
     ) {
         Ok(result) => {
             println!(

@@ -143,6 +143,10 @@ if (-not (Test-IsElevated) -and (Test-NeedsElevation)) {
         Write-Step "the elevated uninstaller returned no exit code; check its window for errors"
         exit 1
     }
+    # The elevated window closes on exit and takes its error message with it.
+    if ($elevated.ExitCode -ne 0) {
+        Write-Step "the elevated uninstaller failed (exit code $($elevated.ExitCode)); run this script from an elevated PowerShell to see why"
+    }
     exit $elevated.ExitCode
 }
 
@@ -166,6 +170,61 @@ if ($taskExists) {
 
 Get-Process -Name $LocalProcessNames -ErrorAction SilentlyContinue |
     Stop-Process -Force -ErrorAction SilentlyContinue
+
+# Purge Computer History before removing any of the product. The installed
+# helper destroys the namespace key in Credential Manager and then deletes the
+# encrypted files; it waits a few seconds for the daemon stopped above to
+# release its lock. If it fails while history files remain, stop here with the
+# helper still installed, so a rerun can retry the purge.
+# $HistoryRoot mirrors history_root() in rust/crates/pincer/src/history_runtime.rs.
+$HistoryHelper = Join-Path $HomeDir "packages\current\pincer-local.exe"
+$HistoryRoot = if ($env:PINCER_HOME) { Join-Path $env:PINCER_HOME "computer-history" } else { Join-Path $RuntimeDir "computer-history" }
+$HistoryKeyItem = "namespace-root-key-v1.io.github.modcritic.pincer.pincer-local.computer-history.v1"
+
+function Test-HistoryFilesRemain {
+    if (-not (Test-Path -LiteralPath $HistoryRoot)) { return $false }
+    $files = @(Get-ChildItem -LiteralPath $HistoryRoot -Recurse -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ne '.pincer-history-root-v1' -and $_.Name -ne 'writer.lock' })
+    return ($files.Count -gt 0)
+}
+
+$historyPurged = $false
+$historyHelperPresent = Test-Path -LiteralPath $HistoryHelper -PathType Leaf
+if ($historyHelperPresent) {
+    # The helper's stderr explains a failure; it must not become a terminating
+    # error under $ErrorActionPreference = 'Stop'.
+    $previousErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $HistoryHelper history purge-offline --yes
+        $historyPurged = ($LASTEXITCODE -eq 0)
+    } finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+}
+if ($historyPurged) {
+    # The helper leaves only its ownership marker, its lock file and the empty
+    # chunks folder.
+    foreach ($leftover in @('.pincer-history-root-v1', 'writer.lock')) {
+        $path = Join-Path $HistoryRoot $leftover
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+    }
+    foreach ($directory in @((Join-Path $HistoryRoot 'chunks'), $HistoryRoot)) {
+        if ((Test-Path -LiteralPath $directory) -and @(Get-ChildItem -LiteralPath $directory -Force).Count -eq 0) {
+            Remove-Item -LiteralPath $directory -Force
+        }
+    }
+    Write-Step "purged Computer History and its key"
+} elseif (Test-HistoryFilesRemain) {
+    if ($historyHelperPresent) {
+        Write-Step "could not purge Computer History in $HistoryRoot (see the message above)"
+    } else {
+        Write-Step "Computer History in $HistoryRoot can only be purged by the installed helper $HistoryHelper, which is missing; reinstall pincer-local first"
+    }
+    throw "the scheduled task and daemon were stopped; the rest of pincer-local is still installed. Run this uninstaller again to retry."
+} elseif ($historyHelperPresent) {
+    Write-Step "no Computer History files to purge; a Credential Manager item named $HistoryKeyItem may remain"
+}
 
 # The visible bin path is local-only, but still require the junction shape the
 # installer creates before removing it.

@@ -127,14 +127,16 @@ pub struct OfflinePurgeResult {
 /// Cryptographically purge one exact history namespace while no writer owns it.
 /// Keys are destroyed and re-enumerated before any retryable on-disk state is
 /// removed, so a partial Keychain failure leaves the ciphertext available for
-/// another purge attempt.
+/// another purge attempt. `writer_wait` is how long to wait for a writer that
+/// still holds the lock, such as a daemon that was just asked to stop.
 pub fn purge_offline(
     root: &Path,
     namespace: &str,
     key_provider: &dyn KeyProvider,
+    writer_wait: Duration,
 ) -> Result<OfflinePurgeResult, HistoryError> {
     prepare_history_root(root)?;
-    let _writer_lease = WriterLease::acquire(root)?;
+    let _writer_lease = WriterLease::acquire_within(root, writer_wait)?;
     let references = key_provider.references(namespace)?;
     for reference in &references {
         key_provider.destroy(namespace, reference)?;
@@ -1598,6 +1600,23 @@ impl WriterLease {
         fs2::FileExt::try_lock_exclusive(&file)
             .map_err(|_| HistoryError::new(HistoryHealthCategory::WriterStopped))?;
         Ok(Self { _file: file })
+    }
+
+    /// Retry `acquire` while another writer holds the lock, until `wait` has
+    /// passed. Only the lock is retried; any other failure returns at once.
+    fn acquire_within(root: &Path, wait: Duration) -> Result<Self, HistoryError> {
+        let deadline = Instant::now() + wait;
+        loop {
+            match Self::acquire(root) {
+                Err(error)
+                    if error.category == HistoryHealthCategory::WriterStopped
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                result => return result,
+            }
+        }
     }
 }
 
@@ -3451,7 +3470,7 @@ mod tests {
         let manager = HistoryManager::new(config(temp.path()), keys.clone(), None);
         manager.enable().unwrap();
         assert_eq!(
-            purge_offline(temp.path(), "test", keys.as_ref())
+            purge_offline(temp.path(), "test", keys.as_ref(), Duration::ZERO)
                 .unwrap_err()
                 .category,
             HistoryHealthCategory::WriterStopped
@@ -3459,12 +3478,32 @@ mod tests {
         manager.disable().unwrap();
         drop(manager);
         fs::write(temp.path().join("admission.json"), b"{}").unwrap();
-        let result = purge_offline(temp.path(), "test", keys.as_ref()).unwrap();
+        let result = purge_offline(temp.path(), "test", keys.as_ref(), Duration::ZERO).unwrap();
         assert_eq!(result.destroyed_keys, 1);
         assert!(keys.references("test").unwrap().is_empty());
         assert!(history_chunk_paths(temp.path()).unwrap().is_empty());
         assert!(!state_path(temp.path()).exists());
         assert!(!temp.path().join("admission.json").exists());
+    }
+
+    #[test]
+    fn offline_purge_waits_for_a_writer_that_is_closing() {
+        let temp = tempfile::tempdir().unwrap();
+        let keys = Arc::new(MemoryKeyProvider::default());
+        let manager = HistoryManager::new(config(temp.path()), keys.clone(), None);
+        manager.enable().unwrap();
+        // An uninstaller stops the daemon and purges right away; the daemon
+        // can still hold writer.lock for a moment while it exits.
+        let closing = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            drop(manager);
+        });
+        let result =
+            purge_offline(temp.path(), "test", keys.as_ref(), Duration::from_secs(5)).unwrap();
+        closing.join().unwrap();
+        assert_eq!(result.destroyed_keys, 1);
+        assert!(keys.references("test").unwrap().is_empty());
+        assert!(history_chunk_paths(temp.path()).unwrap().is_empty());
     }
 
     #[test]
@@ -3478,7 +3517,9 @@ mod tests {
         keys.load_or_create("test").unwrap();
 
         assert_eq!(
-            purge_offline(&root, "test", &keys).unwrap_err().category,
+            purge_offline(&root, "test", &keys, Duration::ZERO)
+                .unwrap_err()
+                .category,
             HistoryHealthCategory::StorageUnavailable
         );
         assert!(state.exists());
@@ -3493,7 +3534,9 @@ mod tests {
         let root = Path::new("relative-computer-history");
 
         assert_eq!(
-            purge_offline(root, "test", &keys).unwrap_err().category,
+            purge_offline(root, "test", &keys, Duration::ZERO)
+                .unwrap_err()
+                .category,
             HistoryHealthCategory::StorageUnavailable
         );
         assert_eq!(keys.references("test").unwrap().len(), 1);
@@ -3528,7 +3571,7 @@ mod tests {
         let keys = MemoryKeyProvider::default();
         keys.load_or_create("test").unwrap();
         assert_eq!(
-            purge_offline(&linked_root, "test", &keys)
+            purge_offline(&linked_root, "test", &keys, Duration::ZERO)
                 .unwrap_err()
                 .category,
             HistoryHealthCategory::StorageUnavailable
@@ -3541,7 +3584,9 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         symlink(&outside, root.join("chunks")).unwrap();
         assert_eq!(
-            purge_offline(&root, "test", &keys).unwrap_err().category,
+            purge_offline(&root, "test", &keys, Duration::ZERO)
+                .unwrap_err()
+                .category,
             HistoryHealthCategory::StorageUnavailable
         );
         assert_eq!(keys.references("test").unwrap().len(), 1);
