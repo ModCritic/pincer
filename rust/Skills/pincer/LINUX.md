@@ -344,20 +344,21 @@ menu command. On X11 it runs in the background by default and activates
 nothing; `delivery_mode: "foreground"` activates the target for the menu walk,
 then activates the window that had focus before. Native Wayland has no
 background route: on Sway and GNOME every call focuses the exact target for
-the walk, then gives focus back to the window that had it (GNOME refuses
-when no window has focus, since there is none to give back). KWin and
-compositors with no trusted adapter refuse with `foreground_unavailable`
-before focusing anything, and on Hyprland it works only while the target
-already has focus. It resolves each labelled AT-SPI menu descendant again
-after the prior menu expands, and refuses missing, duplicate, disabled, or
-non-actionable segments. It works through AT-SPI and never falls back to
-coordinates. Verify the command's semantic effect from fresh state; the
-native `do_action` acknowledgement alone is not task completion. Qt runs the
-final item without closing the menus on the way (they would keep a keyboard
-grab), so `invoke_menu` then closes the menu it opened with the menu-bar
-entry's own `Show Menu` action, in the background; GTK closes its menus
-itself. A menu that stays open is named in the result with how to close it
-(`press_key` Escape on the window).
+the walk, then gives focus back to the window that had it (GNOME refuses when
+no window has focus, since there is none to give back). KWin and compositors
+with no trusted adapter refuse with `foreground_unavailable` before focusing
+anything, saying why; there, click each menu level by `element_token` instead,
+which runs the item's accessibility action without focusing the window. On
+Hyprland it works only while the target already has focus. It resolves each
+labelled AT-SPI menu descendant again after the prior menu expands, and
+refuses missing, duplicate, disabled, or non-actionable segments. It works
+through AT-SPI and never falls back to coordinates. Verify the command's
+semantic effect from fresh state; the native `do_action` acknowledgement alone
+is not task completion. Qt runs the final item without closing the menus on
+the way (they would keep a keyboard grab), so `invoke_menu` then closes the
+menu it opened with the menu-bar entry's own `Show Menu` action, in the
+background; GTK closes its menus itself. A menu that stays open is named in
+the result with how to close it (`press_key` Escape on the window).
 
 ## AT-SPI needs the session bus (headless / containers / `runuser`)
 

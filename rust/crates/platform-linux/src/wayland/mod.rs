@@ -1756,6 +1756,28 @@ pub fn with_target_foreground<T>(
     body: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let _target_guard = bind_foreground_target(pid, window_id);
+    match foreground_adapter(pid, window_id)? {
+        Some(ForegroundAdapter::Sway) => sway_ipc::with_focused_container(window_id, body),
+        Some(ForegroundAdapter::Kwin) => kwin_helper::with_focused_window(pid, window_id, body),
+        Some(ForegroundAdapter::Shell) => shell_helper::with_focused_window(pid, window_id, body),
+        None => anyhow::bail!(
+            "foreground_unavailable: no trusted Wayland compositor adapter can confirm exact \
+             target window {window_id} for pid {pid}; no input was sent"
+        ),
+    }
+}
+
+/// The compositor adapter that knows `window_id` as `pid`'s window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForegroundAdapter {
+    Sway,
+    Kwin,
+    Shell,
+}
+
+/// Find the adapter for an exact target, or `None` when no trusted adapter
+/// knows it. A Sway container owned by another pid is refused.
+fn foreground_adapter(pid: u32, window_id: u64) -> anyhow::Result<Option<ForegroundAdapter>> {
     if let Some(window) = sway_ipc::window_for_id(window_id) {
         if window.pid != pid {
             anyhow::bail!(
@@ -1763,26 +1785,50 @@ pub fn with_target_foreground<T>(
                 window.pid
             );
         }
-        return sway_ipc::with_focused_container(window_id, body);
+        return Ok(Some(ForegroundAdapter::Sway));
     }
     if kwin_helper::trusted_window_for_id(pid, window_id).is_some() {
-        return kwin_helper::with_focused_window(pid, window_id, body);
+        return Ok(Some(ForegroundAdapter::Kwin));
     }
     if shell_helper::trusted_window_for_id(pid, window_id).is_some() {
-        return shell_helper::with_focused_window(pid, window_id, body);
+        return Ok(Some(ForegroundAdapter::Shell));
     }
-    anyhow::bail!(
-        "foreground_unavailable: no trusted Wayland compositor adapter can confirm exact \
-         target window {window_id} for pid {pid}; no input was sent"
+    Ok(None)
+}
+
+/// Why [`with_target_activated`] refuses where Pincer cannot give focus
+/// back (`kwin`: the KWin helper knows the window; otherwise no trusted
+/// adapter does), and what works instead. Element-token clicks run each
+/// item's AT-SPI action without activating anything; in the Sway sandbox
+/// they ran GTK3 menus while another window kept focus (2026-12-08).
+fn activation_refusal(pid: u32, window_id: u64, kwin: bool) -> String {
+    let why = if kwin {
+        "the KWin helper identifies windows but cannot focus one".to_owned()
+    } else {
+        format!(
+            "Pincer can focus an exact window and read which window had focus only through \
+             Sway IPC or the GNOME Shell helper, and neither knows window {window_id} of pid \
+             {pid}"
+        )
+    };
+    format!(
+        "foreground_unavailable: the menu walk needs window {window_id} focused and the \
+         window that had focus given it back afterward, which Pincer cannot do here: {why}. \
+         Nothing was focused. invoke_menu works on Sway, on GNOME with the \
+         winrects@pincer helper, and on X11. Here, open the menu level by level \
+         instead: click each entry by element_token from get_window_state (query its \
+         label); a token click runs the item's accessibility action without focusing \
+         the window."
     )
 }
 
 /// Run an AT-SPI operation that needs its window active, `invoke_menu`'s
-/// menu walk, then give focus back. Sway and GNOME go through
+/// menu walk, then give focus back. Sway and GNOME use the same guards as
 /// [`with_target_foreground`]: the exact pid and window are checked, the
 /// prior focus is recorded, and it is restored after `body`. KWin and
-/// compositors with no trusted adapter refuse there before anything is
-/// focused; GNOME also refuses when no window has focus. Hyprland can only
+/// compositors with no trusted adapter refuse before anything is focused,
+/// saying why and what works instead ([`activation_refusal`]); GNOME also
+/// refuses when no window has focus. Hyprland can only
 /// confirm a target that already has focus, so nothing moves and nothing is
 /// owed. The nested cua-compositor focuses by pid, as
 /// [`activate_window_for_input_target`] does; Pincer's client for its
@@ -1797,7 +1843,14 @@ pub fn with_target_activated<T>(
         activate_window_for_input_target(window_id, Some(pid))?;
         return body();
     }
-    with_target_foreground(pid, window_id, body)
+    match foreground_adapter(pid, window_id)? {
+        Some(ForegroundAdapter::Sway) => sway_ipc::with_focused_container(window_id, body),
+        Some(ForegroundAdapter::Shell) => shell_helper::with_focused_window(pid, window_id, body),
+        Some(ForegroundAdapter::Kwin) => {
+            anyhow::bail!("{}", activation_refusal(pid, window_id, true))
+        }
+        None => anyhow::bail!("{}", activation_refusal(pid, window_id, false)),
+    }
 }
 
 /// The focus a held button owes back: `prior` had focus before the press
@@ -4277,6 +4330,30 @@ mod tests {
         );
         assert!(body.contains("crate::wayland::with_target_activated(pid, window_id, ||"));
         assert!(!body.contains("activate_window_for_input_target"));
+    }
+
+    /// Where Pincer cannot give focus back, invoke_menu's guard refuses with
+    /// its own text: why, that nothing was focused, and what works instead
+    /// (the raw-input guard's refusal names libei and raw input instead).
+    #[test]
+    fn a_menu_walk_refused_for_focus_says_why_and_what_works() {
+        for kwin in [false, true] {
+            let text = activation_refusal(42, 7, kwin);
+            assert!(text.starts_with("foreground_unavailable: "), "{text}");
+            assert!(text.contains("given it back afterward"), "{text}");
+            assert!(text.contains("Nothing was focused."), "{text}");
+            assert!(text.contains("invoke_menu works on Sway, on GNOME"), "{text}");
+            assert!(text.contains("element_token from get_window_state"), "{text}");
+        }
+        assert!(activation_refusal(42, 7, true).contains("KWin helper"));
+        assert!(activation_refusal(42, 7, false).contains("window 7 of pid 42"));
+        let helper = item_source(
+            include_str!("mod.rs"),
+            concat!("pub fn with_target_", "activated<T>("),
+        );
+        assert!(helper.contains("activation_refusal(pid, window_id, true)"));
+        assert!(helper.contains("activation_refusal(pid, window_id, false)"));
+        assert!(!helper.contains("with_target_foreground("));
     }
 
     /// The `swaymsg` stand-in for [`an_activated_sway_target_gets_focus_back`]:
