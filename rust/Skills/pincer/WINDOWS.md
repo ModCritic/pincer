@@ -600,10 +600,11 @@ It uses `ExpandCollapsePattern` at intermediate hops and `InvokePattern` or
 after every expansion. It refuses ambiguous, missing, or disabled segments
 (`menu_path_unavailable`) and never falls back to pixels. Verify the command's
 semantic effect afterward. On Windows it activates the target window for the
-menu walk (unless it is already in front) and then restores the previous
-foreground; when Windows does not activate it, the refusal is
-`foreground_unavailable`. A pattern call that fails on a segment it found is
-`menu_action_failed`.
+menu walk (unless it is already in front) and then gives the previous
+foreground back, once a classic menu's loop has ended; when Windows does not
+activate the target, the refusal is `foreground_unavailable`, and when Windows
+does not give the foreground back, the result says so and names that window. A
+pattern call that fails on a segment it found is `menu_action_failed`.
 
 ### `(x, y)` mode (element px action / pixel)
 

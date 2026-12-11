@@ -9091,11 +9091,84 @@ fn menu_refusal(code: &str, message: String) -> ToolResult {
     }))
 }
 
-/// Why the blocking part of invoke_menu stopped: the target could not be
-/// activated, or the UIA walk refused.
-enum MenuRunError {
-    Activation(String),
-    Walk(crate::uia::MenuPathError),
+/// Whether `target`'s thread is in a Win32 menu loop (`GUI_INMENUMODE`).
+fn in_menu_mode(target: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO, GUI_INMENUMODE,
+    };
+    let thread = unsafe { GetWindowThreadProcessId(target, None) };
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    thread != 0
+        && unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok()
+        && info.flags.0 & GUI_INMENUMODE.0 != 0
+}
+
+/// Wait up to a second for `target`'s thread to leave its menu loop.
+fn wait_for_menu_mode_end(target: windows::Win32::Foundation::HWND) {
+    let started = std::time::Instant::now();
+    while in_menu_mode(target) && started.elapsed() < std::time::Duration::from_secs(1) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Give the foreground back to `prior` after the menu walk on `target`, and
+/// say whether Windows did.
+///
+/// Microsoft's SetForegroundWindow page lists "No menus are active" among
+/// the conditions for a foreground change. A classic menu's loop ends a
+/// moment after its item runs: in the Windows 10 21H2 VM, giving the
+/// foreground back right after a Notepad item ran left Notepad in front in 3
+/// of 5 calls, each time with the popup still on screen (2026-12-11). So
+/// after an item ran, the restore waits for the target's thread to leave its
+/// menu loop. A refused walk leaves open the menu it opened; when the
+/// foreground does not move while that menu is up, `WM_CANCELMODE` to the
+/// target closes it (it closed a Notepad, WinForms and WPF menu in the same
+/// VM) before the next try.
+fn restore_foreground_after_menu(
+    target: windows::Win32::Foundation::HWND,
+    prior: windows::Win32::Foundation::HWND,
+    item_ran: bool,
+) -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, PostMessageW, WM_CANCELMODE,
+    };
+    if item_ran {
+        wait_for_menu_mode_end(target);
+    }
+    for attempt in 0..3 {
+        if unsafe { crate::input::force_foreground_attached(prior) } {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            if unsafe { GetForegroundWindow() } == prior {
+                return true;
+            }
+        }
+        if attempt == 0 && in_menu_mode(target) {
+            let _ = unsafe { PostMessageW(target, WM_CANCELMODE, WPARAM(0), LPARAM(0)) };
+            wait_for_menu_mode_end(target);
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    false
+}
+
+/// What a result says when the foreground did not go back to `prior`.
+fn foreground_not_returned(prior: u64) -> String {
+    let mut owner_pid = 0_u32;
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+            windows::Win32::Foundation::HWND(prior as usize as *mut _),
+            Some(&mut owner_pid),
+        )
+    };
+    format!(
+        "; Windows did not give the foreground back to window_id {prior} (pid {owner_pid}), so the \
+         target stays in front; bring_to_front on that window asks Windows again"
+    )
 }
 
 /// Activate a window for a visible native-menu operation. Windows may reject
@@ -9183,7 +9256,7 @@ impl Tool for InvokeMenuTool {
             let prior = unsafe { GetForegroundWindow() };
             let needs_activation = prior != hwnd;
             let used_activation_retry = if needs_activation {
-                activate_window_for_menu(hwnd).map_err(MenuRunError::Activation)?
+                activate_window_for_menu(hwnd)?
             } else {
                 false
             };
@@ -9191,19 +9264,19 @@ impl Tool for InvokeMenuTool {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             let result = crate::uia::invoke_menu_path(hwnd_value, &path);
-            if needs_activation && !prior.0.is_null() {
-                let _ = unsafe { crate::input::force_foreground_attached(prior) };
-            }
-            result
-                .map(|()| used_activation_retry)
-                .map_err(MenuRunError::Walk)
+            let not_returned = (needs_activation
+                && !prior.0.is_null()
+                && !restore_foreground_after_menu(hwnd, prior, result.is_ok()))
+            .then(|| foreground_not_returned(prior.0 as usize as u64))
+            .unwrap_or_default();
+            Ok((result.map(|()| used_activation_retry), not_returned))
         })
         .await;
 
         match outcome {
-            Ok(Ok(used_activation_retry)) => ToolResult::text(
-                "Resolved the live native menu path and dispatched its final accessibility action; verify the command's semantic effect from fresh state.",
-            )
+            Ok(Ok((Ok(used_activation_retry), not_returned))) => ToolResult::text(format!(
+                "Resolved the live native menu path and dispatched its final accessibility action{not_returned}; verify the command's semantic effect from fresh state.",
+            ))
             .with_action_record(
                 ActionExecutionRecord::builder(
                     ActionEffect::Unverifiable,
@@ -9216,18 +9289,21 @@ impl Tool for InvokeMenuTool {
                     detail: "Every menu hop resolved uniquely and UI Automation accepted the final action"
                         .into(),
                 })
-                .detail(if used_activation_retry {
-                    "target activation required a bounded reserved-key foreground-lock retry"
-                } else {
-                    "target was already foreground or activated without a foreground-lock retry"
-                })
+                .detail(format!(
+                    "{}{not_returned}",
+                    if used_activation_retry {
+                        "target activation required a bounded reserved-key foreground-lock retry"
+                    } else {
+                        "target was already foreground or activated without a foreground-lock retry"
+                    }
+                ))
                 .build()
                 .expect("invoke_menu record is valid"),
             ),
             // Nothing was activated or walked.
-            Ok(Err(MenuRunError::Activation(error))) => menu_refusal("foreground_unavailable", error),
-            Ok(Err(MenuRunError::Walk(error))) => {
-                menu_refusal(error.code(), error.message().to_owned())
+            Ok(Err(error)) => menu_refusal("foreground_unavailable", error),
+            Ok(Ok((Err(error), not_returned))) => {
+                menu_refusal(error.code(), format!("{}{not_returned}", error.message()))
             }
             // No refusal code: what the task did before it panicked is unknown.
             Err(error) => ToolResult::error(format!("invoke_menu: blocking task failed: {error}")),
