@@ -155,18 +155,24 @@ pub(crate) unsafe fn force_foreground_assisted(target: HWND) -> (bool, bool) {
     (false, true)
 }
 
-/// RAII guard that makes a specific target window **unable to become the
-/// foreground/active window** for the duration of an actuation, by adding the
-/// `WS_EX_NOACTIVATE` extended style to its top-level window.
+/// RAII guard that keeps a click from activating a specific target window for
+/// the duration of an actuation, by adding the `WS_EX_NOACTIVATE` extended
+/// style to its top-level window.
 ///
 /// Why this and not a global foreground-lock: our own injected/posted input
 /// (or a UIA-Invoke) legitimizes the target's foreground claim, so even a
-/// maxed `SPI_*FOREGROUNDLOCKTIMEOUT` won't stop the steal. `WS_EX_NOACTIVATE`
-/// is categorical — Windows refuses to activate the window *at all* (clicks,
-/// `SetForegroundWindow(self)` from WPF/XAML/Tauri handlers, mouse-activate) —
-/// while the window still RECEIVES the click/key. It is per-window (no session
-/// side effects) and reversed on drop. Covers the self-activation that the
-/// EnableWindow/UWP bypass cannot (WPF `UIElement.Focus()`→SetForegroundWindow).
+/// maxed `SPI_*FOREGROUNDLOCKTIMEOUT` won't stop the steal. With
+/// `WS_EX_NOACTIVATE` a click does not bring the window to the foreground,
+/// while the window still RECEIVES the click/key. It does not stop an explicit
+/// `SetForegroundWindow`, which Microsoft's extended-window-styles page gives
+/// as the way to activate such a window. In the Windows 10 21H2 VM
+/// (2026-12-11), a WPF window's `SetForegroundWindow` on itself and Pincer's
+/// cross-process `bring_to_front` both activated a window with the style,
+/// while WPF's `UIElement.Focus()` did not (it did without the style). So it
+/// covers that WPF self-activation, which the EnableWindow/UWP bypass does
+/// not; for an explicit self-`SetForegroundWindow` (Chromium's click handler)
+/// callers re-assert the user's foreground afterward. It is per-window (no
+/// session side effects) and reversed on drop.
 pub struct NoActivateGuard {
     // Store the handle as an integer so the guard is `Send` and can be held
     // across `.await` in the async tools.
