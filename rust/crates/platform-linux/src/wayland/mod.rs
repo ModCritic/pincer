@@ -3970,67 +3970,113 @@ fn merge_atspi_windows(
     }
 }
 
+/// Give native toplevels that have no pid the pid of their AT-SPI frame (and, with
+/// `adopt_atspi_ids`, its id). Matching runs by title first, then by app id, and in each
+/// pass compares every native window that carries the key with every unclaimed AT-SPI
+/// record that carries it:
+/// - one native window and one record: they are the same window (pid, geometry, id);
+/// - as many windows as records, all records of one pid: each window gets that pid only,
+///   since which record is which window is unknown;
+/// - anything else is ambiguous and nothing is assigned.
+///
+/// `atspi` may be filtered to one pid, so a record that looks unique there can still belong
+/// to another native window with the same app id; counting the native side keeps a
+/// pid-scoped lookup from giving one process's pid to another process's window. The result does not
+/// depend on the order of either list (the native list comes from a HashMap).
 fn enrich_native_windows(
     mut native: Vec<WindowInfo>,
     atspi: Vec<WindowInfo>,
     adopt_atspi_ids: bool,
 ) -> Vec<WindowInfo> {
     let mut claimed = std::collections::HashSet::new();
-    for window in &mut native {
-        if window.pid.is_some() {
-            continue;
-        }
-        let native_title = undecorated_native_title(window);
-        let title_match = atspi.iter().enumerate().find_map(|(index, candidate)| {
-            (!claimed.contains(&index)
-                && !native_title.is_empty()
-                && candidate.title == native_title)
-                .then_some(index)
-        });
-        let app_match = title_match.or_else(|| {
-            let matches = atspi
-                .iter()
-                .enumerate()
-                .filter(|(index, candidate)| {
-                    !claimed.contains(index)
-                        && !window.app_name.is_empty()
-                        && candidate.app_name == window.app_name
-                })
-                .map(|(index, _)| index)
-                .collect::<Vec<_>>();
-            (matches.len() == 1).then(|| matches[0])
-        });
-        let Some(index) = app_match else { continue };
-        claimed.insert(index);
-        let candidate = &atspi[index];
-        window.pid = candidate.pid;
-        if adopt_atspi_ids {
-            let toplevel = Toplevel {
-                title: undecorated_native_title(window).to_owned(),
-                app_id: window.app_name.clone(),
-                closed: false,
-                activated: false,
-            };
-            window.xid = candidate.xid;
-            remember_identity(window.xid, &toplevel);
-        }
-        if window.width == 0 || window.height == 0 {
-            window.x = candidate.x;
-            window.y = candidate.y;
-            window.width = candidate.width;
-            window.height = candidate.height;
-        }
-        if adopt_atspi_ids {
-            if let Some(pid) = candidate.pid {
-                if let Some((window_x, window_y)) = inject_window_origin(pid) {
-                    window.x = window_x;
-                    window.y = window_y;
+    let mut matched = std::collections::HashSet::new();
+    for by_app_id in [false, true] {
+        let native_key = |window: &WindowInfo| -> String {
+            if by_app_id {
+                window.app_name.clone()
+            } else {
+                undecorated_native_title(window).to_owned()
+            }
+        };
+        let atspi_key = |window: &WindowInfo| -> String {
+            if by_app_id {
+                window.app_name.clone()
+            } else {
+                window.title.clone()
+            }
+        };
+        let mut keys: Vec<String> = native
+            .iter()
+            .enumerate()
+            .filter(|(index, window)| window.pid.is_none() && !matched.contains(index))
+            .map(|(_, window)| native_key(window))
+            .filter(|key| !key.is_empty())
+            .collect();
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            // Native windows that already carry a pid still count: a record with their key
+            // could be theirs.
+            let windows: Vec<usize> = (0..native.len())
+                .filter(|index| !matched.contains(index) && native_key(&native[*index]) == key)
+                .collect();
+            let records: Vec<usize> = (0..atspi.len())
+                .filter(|index| !claimed.contains(index) && atspi_key(&atspi[*index]) == key)
+                .collect();
+            if windows.len() == 1 && records.len() == 1 {
+                let (index, record) = (windows[0], records[0]);
+                if native[index].pid.is_none() {
+                    adopt_atspi_record(&mut native[index], &atspi[record], adopt_atspi_ids);
+                    matched.insert(index);
+                    claimed.insert(record);
+                }
+            } else if windows.len() > 1
+                && windows.len() == records.len()
+                && windows.iter().all(|index| native[*index].pid.is_none())
+            {
+                let pid = atspi[records[0]].pid;
+                if pid.is_some() && records.iter().all(|record| atspi[*record].pid == pid) {
+                    for index in windows {
+                        native[index].pid = pid;
+                        matched.insert(index);
+                    }
+                    claimed.extend(records);
                 }
             }
         }
-        window.is_on_screen = candidate.is_on_screen;
     }
     native
+}
+
+/// Copy a matched AT-SPI record's pid, and geometry when the compositor gave none, onto a
+/// native window; with `adopt_atspi_ids`, its id too.
+fn adopt_atspi_record(window: &mut WindowInfo, candidate: &WindowInfo, adopt_atspi_ids: bool) {
+    window.pid = candidate.pid;
+    if adopt_atspi_ids {
+        let toplevel = Toplevel {
+            title: undecorated_native_title(window).to_owned(),
+            app_id: window.app_name.clone(),
+            closed: false,
+            activated: false,
+        };
+        window.xid = candidate.xid;
+        remember_identity(window.xid, &toplevel);
+    }
+    if window.width == 0 || window.height == 0 {
+        window.x = candidate.x;
+        window.y = candidate.y;
+        window.width = candidate.width;
+        window.height = candidate.height;
+    }
+    if adopt_atspi_ids {
+        if let Some(pid) = candidate.pid {
+            if let Some((window_x, window_y)) = inject_window_origin(pid) {
+                window.x = window_x;
+                window.y = window_y;
+            }
+        }
+    }
+    window.is_on_screen = candidate.is_on_screen;
 }
 
 fn undecorated_native_title(window: &WindowInfo) -> &str {
@@ -4542,6 +4588,91 @@ esac
             ),
             (20, 30, 800, 600)
         );
+    }
+
+    fn app_window(xid: u64, title: &str, app: &str) -> WindowInfo {
+        let mut w = window(xid, None, &format!("{title} [{app}]"));
+        w.app_name = app.into();
+        w
+    }
+
+    fn accessible_window(xid: u64, pid: u32, title: &str, app: &str) -> WindowInfo {
+        let mut w = window(xid, Some(pid), title);
+        w.app_name = app.into();
+        w
+    }
+
+    // Seen on labwc 2026-12-10: list_windows filtered to one pid returned another process's
+    // window under that pid in 9 of 20 calls. The native list comes in HashMap order, and
+    // when the other window came first it took the pid-filtered AT-SPI record by app id.
+    #[test]
+    fn pid_scoped_atspi_list_never_lends_its_pid_to_another_window() {
+        let target = app_window(80, "Menu Target", "menupad");
+        let other = app_window(81, "Menu Other", "menupad");
+        let only_target = vec![accessible_window(42 << 16, 42, "Menu Target", "menupad")];
+        for native in [
+            vec![target.clone(), other.clone()],
+            vec![other.clone(), target.clone()],
+        ] {
+            let enriched = enrich_native_windows(native, only_target.clone(), false);
+            let pid_of = |xid| enriched.iter().find(|w| w.xid == xid).unwrap().pid;
+            assert_eq!(pid_of(80), Some(42));
+            assert_eq!(pid_of(81), None);
+        }
+    }
+
+    #[test]
+    fn app_id_fallback_needs_one_window_on_each_side() {
+        // One native window and one AT-SPI record of the app: the title changed since the
+        // AT-SPI read and the app id still pairs them.
+        let enriched = enrich_native_windows(
+            vec![app_window(80, "New title", "foo")],
+            vec![accessible_window(7 << 16, 7, "Old title", "foo")],
+            false,
+        );
+        assert_eq!(enriched[0].pid, Some(7));
+
+        // Two native windows of the app and one record: which window owns it is unknown.
+        let enriched = enrich_native_windows(
+            vec![app_window(80, "One", "foo"), app_window(81, "Two", "foo")],
+            vec![accessible_window(7 << 16, 7, "Three", "foo")],
+            false,
+        );
+        assert!(enriched.iter().all(|w| w.pid.is_none()));
+    }
+
+    #[test]
+    fn shared_title_assigns_a_pid_only_when_every_record_has_it() {
+        // Two terminals titled "bash" and one AT-SPI record: ambiguous, nothing assigned.
+        let enriched = enrich_native_windows(
+            vec![app_window(80, "bash", "term"), app_window(81, "bash", "term")],
+            vec![accessible_window(9 << 16, 9, "bash", "term")],
+            false,
+        );
+        assert!(enriched.iter().all(|w| w.pid.is_none()));
+
+        // Two records of one process: both windows are that pid's, though which record is
+        // which window is unknown, so geometry stays the compositor's.
+        let mut first = accessible_window(9 << 16, 9, "bash", "term");
+        first.width = 640;
+        let second = accessible_window((9 << 16) + 1, 9, "bash", "term");
+        let enriched = enrich_native_windows(
+            vec![app_window(80, "bash", "term"), app_window(81, "bash", "term")],
+            vec![first, second],
+            false,
+        );
+        assert!(enriched.iter().all(|w| w.pid == Some(9) && w.width == 0));
+
+        // Two records of different processes: ambiguous again.
+        let enriched = enrich_native_windows(
+            vec![app_window(80, "bash", "term"), app_window(81, "bash", "term")],
+            vec![
+                accessible_window(9 << 16, 9, "bash", "term"),
+                accessible_window(11 << 16, 11, "bash", "term"),
+            ],
+            false,
+        );
+        assert!(enriched.iter().all(|w| w.pid.is_none()));
     }
 
     #[test]
