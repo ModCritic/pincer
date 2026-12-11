@@ -540,8 +540,8 @@ fn harness_gtk3_invoke_menu_live_path() {
                 }),
             );
             assert!(refused.is_error(), "missing menu path was accepted");
-            // Only the missing leaf may refuse; a pid, window, or activation
-            // failure would share the code but name a different cause.
+            // Only the missing leaf may refuse: a pid, window, or activation
+            // failure has a code of its own, and the message names the segment.
             assert_eq!(
                 refused.structured()["refusal"]["code"],
                 "menu_path_unavailable",

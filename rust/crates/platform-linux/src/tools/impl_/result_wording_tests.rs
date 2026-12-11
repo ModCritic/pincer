@@ -193,6 +193,120 @@ fn invoke_menu_says_when_the_app_did_not_answer_the_final_action() {
     assert_eq!(result.structured_content.unwrap()["acknowledged"], false);
 }
 
+/// invoke_menu refused everything as menu_path_unavailable, a window of
+/// another pid and an activation the compositor could not do included
+/// (headless labwc and Sway without SWAYSOCK, 2026-12-10). Each refusal now
+/// carries the code of its cause.
+#[test]
+fn invoke_menu_refusals_carry_the_code_of_their_cause() {
+    use crate::atspi::native::{MenuWalkError, MenuWalkFailure};
+    let code = |result: &ToolResult| {
+        let structured = result
+            .structured_content
+            .as_ref()
+            .expect("structured refusal");
+        assert_eq!(
+            structured["code"], structured["refusal"]["code"],
+            "{structured}"
+        );
+        assert_eq!(structured["status"], "refused", "{structured}");
+        structured["code"].as_str().unwrap().to_owned()
+    };
+
+    let gone = menu_window_refusal(42, 7, None);
+    assert_eq!(code(&gone), "window_not_found");
+    assert!(
+        text(&gone).contains("window_id 7 is not an open window"),
+        "{}",
+        text(&gone)
+    );
+    let foreign = menu_window_refusal(42, 7, Some(Some(43)));
+    assert_eq!(code(&foreign), "owner_pid_mismatch");
+    assert_eq!(
+        foreign.structured_content.as_ref().unwrap()["owner_pid"],
+        43
+    );
+    assert!(
+        text(&foreign).contains("belongs to pid 43, not pid 42"),
+        "{}",
+        text(&foreign)
+    );
+    let no_pid = menu_window_refusal(42, 7, Some(None));
+    assert_eq!(code(&no_pid), "owner_pid_mismatch");
+    assert!(
+        text(&no_pid).contains("listed without a pid"),
+        "{}",
+        text(&no_pid)
+    );
+    assert!(no_pid
+        .structured_content
+        .as_ref()
+        .unwrap()
+        .get("owner_pid")
+        .is_none());
+
+    // The Wayland guard's refusal text starts with its code.
+    let guard = anyhow::anyhow!("{}", crate::wayland::activation_refusal(42, 7, false));
+    let refused = menu_activation_refusal(&guard, crate::input::foreground::error_code(&guard));
+    assert_eq!(code(&refused), "foreground_unavailable");
+    assert!(
+        text(&refused).starts_with("invoke_menu: target window could not be activated: "),
+        "{}",
+        text(&refused)
+    );
+    let timed_out = anyhow::anyhow!("foreground_timeout: no answer");
+    assert_eq!(
+        code(&menu_activation_refusal(
+            &timed_out,
+            crate::input::foreground::error_code(&timed_out)
+        )),
+        "foreground_timeout"
+    );
+    assert_eq!(
+        code(&menu_activation_refusal(
+            "no compositor adapter ran the menu walk",
+            None
+        )),
+        "foreground_unavailable"
+    );
+
+    for (failure, expected) in [
+        (MenuWalkFailure::Path, "menu_path_unavailable"),
+        (MenuWalkFailure::Accessibility, "accessibility_unavailable"),
+        (MenuWalkFailure::Timeout, "ax_timeout"),
+        (MenuWalkFailure::Action, "menu_action_failed"),
+    ] {
+        let refused = menu_walk_refusal(
+            MenuWalkError {
+                failure,
+                message: "why".into(),
+            },
+            "; after",
+        );
+        assert_eq!(code(&refused), expected);
+        assert_eq!(text(&refused), "invoke_menu: why; after");
+    }
+}
+
+/// A blank segment is an argument error, refused before any window is
+/// listed.
+#[tokio::test]
+async fn invoke_menu_refuses_a_blank_segment_as_an_invalid_argument() {
+    let result = InvokeMenuTool
+        .invoke(serde_json::json!({"pid": 1, "window_id": 2, "path": ["File", "  "]}))
+        .await;
+    let structured = result
+        .structured_content
+        .as_ref()
+        .expect("structured refusal");
+    assert_eq!(structured["code"], "invalid_arguments", "{structured}");
+    assert!(
+        text(&result).contains("path segment 1 is empty"),
+        "{}",
+        text(&result)
+    );
+}
+
 #[test]
 fn a_scroll_bar_that_did_not_move_is_no_change_not_success() {
     // KWrite, 300 lines, 10 synthetic wheel steps down (desc-test round 2):

@@ -351,7 +351,11 @@ anything, saying why; there, click each menu level by `element_token` instead,
 which runs the item's accessibility action without focusing the window. On
 Hyprland it works only while the target already has focus. It resolves each
 labelled AT-SPI menu descendant again after the prior menu expands, and
-refuses missing, duplicate, disabled, or non-actionable segments. It works
+refuses missing, duplicate, disabled, or non-actionable segments
+(`menu_path_unavailable`). Other refusals name their cause: a window that is
+closed or not the pid's (`window_not_found`, `owner_pid_mismatch`), an app
+missing from the AT-SPI bus (`accessibility_unavailable`), an AT-SPI timeout
+(`ax_timeout`), or an item whose action failed (`menu_action_failed`). It works
 through AT-SPI and never falls back to coordinates. Verify the command's
 semantic effect from fresh state; the native `do_action` acknowledgement alone
 is not task completion. Qt runs the final item without closing the menus on

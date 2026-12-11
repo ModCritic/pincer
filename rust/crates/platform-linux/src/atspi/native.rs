@@ -4235,10 +4235,17 @@ fn exact_menu_path_matches(visited: &[Visited<'_>], path: &[String]) -> Vec<usiz
 /// the first hop opened is closed when the toolkit left it open (see
 /// [`close_opened_menu`]). A segment that is not found is refused with the
 /// labels at its level ([`menu_level_labels`]), read before that menu closes.
-pub fn invoke_menu_path_in(pid: u32, xid: u64, path: &[String]) -> Result<MenuInvoked> {
-    bounded(
+pub fn invoke_menu_path_in(
+    pid: u32,
+    xid: u64,
+    path: &[String],
+) -> std::result::Result<MenuInvoked, MenuWalkError> {
+    let walked = bounded(
         async {
-            let shared = shared_connection().await?;
+            let shared = match shared_connection().await {
+                Ok(shared) => shared,
+                Err(error) => return Ok(Err(MenuWalkError::accessibility(error))),
+            };
             let conn = shared.as_ref();
             // The first hop (the menu-bar entry), its action proxy and the
             // action index that opened its menu.
@@ -4250,22 +4257,108 @@ pub fn invoke_menu_path_in(pid: u32, xid: u64, path: &[String]) -> Result<MenuIn
                 }
                 None => MenuCleanup::NoneOpen,
             };
-            match (walked, cleanup) {
+            Ok(match (walked, cleanup) {
                 (Ok(acknowledged), cleanup) => Ok(MenuInvoked {
                     cleanup,
                     unacknowledged: !acknowledged,
                 }),
-                (Err(error), MenuCleanup::StillOpen { menu }) => Err(anyhow!(
-                    "{error}. The {menu} menu Pincer opened is still open, so pid {pid} holds a \
-                     keyboard grab until it closes: press_key escape on window {xid} closes it \
-                     (with delivery_mode foreground if a background press is refused)"
-                )),
+                (Err(error), MenuCleanup::StillOpen { menu }) => Err(MenuWalkError {
+                    message: format!(
+                        "{}. The {menu} menu Pincer opened is still open, so pid {pid} holds a \
+                         keyboard grab until it closes: press_key escape on window {xid} closes \
+                         it (with delivery_mode foreground if a background press is refused)",
+                        error.message
+                    ),
+                    ..error
+                }),
                 (Err(error), _) => Err(error),
-            }
+            })
         },
-        || Err(anyhow!("invoke_menu timed out for pid {pid}")),
-    )
+        || {
+            Ok(Err(MenuWalkError::new(
+                MenuWalkFailure::Timeout,
+                format!("invoke_menu timed out for pid {pid}"),
+            )))
+        },
+    );
+    walked.unwrap_or_else(|error| Err(MenuWalkError::accessibility(error)))
 }
+
+/// Why invoke_menu's walk stopped. Each kind is a refusal code of its own
+/// ([`MenuWalkFailure::code`]), so a caller can tell a path to correct from an
+/// app that could not be reached or an action that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuWalkFailure {
+    /// A segment is missing, ambiguous or disabled, or offers no activation
+    /// action Pincer may fire.
+    Path,
+    /// The app could not be reached over AT-SPI: no connection to the
+    /// accessibility bus, or no AT-SPI application for the pid.
+    Accessibility,
+    /// AT-SPI did not answer within the operation's budget. A menu may have
+    /// opened before it stopped answering.
+    Timeout,
+    /// A segment was found, but its accessibility action failed or the app
+    /// declined it. A menu may have opened before that segment.
+    Action,
+}
+
+impl MenuWalkFailure {
+    /// The structured refusal code.
+    pub fn code(self) -> &'static str {
+        match self {
+            MenuWalkFailure::Path => "menu_path_unavailable",
+            MenuWalkFailure::Accessibility => "accessibility_unavailable",
+            MenuWalkFailure::Timeout => "ax_timeout",
+            MenuWalkFailure::Action => "menu_action_failed",
+        }
+    }
+}
+
+/// A refused menu walk: its kind and the sentence that says why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuWalkError {
+    pub failure: MenuWalkFailure,
+    pub message: String,
+}
+
+impl MenuWalkError {
+    fn new(failure: MenuWalkFailure, message: impl Into<String>) -> Self {
+        Self {
+            failure,
+            message: message.into(),
+        }
+    }
+
+    fn path(message: impl Into<String>) -> Self {
+        Self::new(MenuWalkFailure::Path, message)
+    }
+
+    fn action(message: impl Into<String>) -> Self {
+        Self::new(MenuWalkFailure::Action, message)
+    }
+
+    /// An error from connecting to AT-SPI or finding the app on it; the
+    /// app lookup's own timeout (`app_lookup_timeout`) is a timeout.
+    fn accessibility(error: anyhow::Error) -> Self {
+        let message = error.to_string();
+        if message == "app_lookup_timeout" {
+            return Self::new(
+                MenuWalkFailure::Timeout,
+                "the AT-SPI application lookup did not answer in time",
+            );
+        }
+        Self::new(MenuWalkFailure::Accessibility, message)
+    }
+}
+
+impl std::fmt::Display for MenuWalkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for MenuWalkError {}
 
 /// What invoke_menu did once every segment resolved and the final item's
 /// action was sent.
@@ -4297,7 +4390,7 @@ async fn invoke_menu_hops<'a>(
     xid: u64,
     path: &[String],
     opener: &mut Option<MenuOpener<'a>>,
-) -> Result<bool> {
+) -> std::result::Result<bool, MenuWalkError> {
     // The entry the previous hop activated: the next segment is looked for
     // inside it first.
     let mut anchor: Option<RawObjectRef> = None;
@@ -4319,10 +4412,10 @@ async fn invoke_menu_hops<'a>(
                         if entries.iter().any(|(label, enabled)| {
                             !enabled && menu_label_matches(label, &path[depth])
                         }) {
-                            anyhow::bail!(
+                            return Err(MenuWalkError::path(format!(
                                 "menu path segment {depth} \"{}\" is disabled",
                                 one_line(&path[depth])
-                            );
+                            )));
                         }
                         let labels: Vec<String> =
                             entries.into_iter().map(|(label, _)| label).collect();
@@ -4338,26 +4431,27 @@ async fn invoke_menu_hops<'a>(
                         } else {
                             Vec::new()
                         };
-                        anyhow::bail!(
+                        return Err(MenuWalkError::path(format!(
                             "{}{}",
                             pincer_core::menu_label::missing_segment_message(depth, path, &labels),
                             pincer_core::menu_label::other_menus_note(depth, path, &menu_bar)
-                        );
+                        )));
                     }
                 }
             }
         };
-        let chosen = activation_index(&hop.role, &hop.actions)
-            .ok_or_else(|| anyhow!("menu path segment {depth} has no safe activation action"))?;
-        let proxies = hop
-            .acc
-            .proxies()
-            .await
-            .map_err(|error| anyhow!("interface proxies unavailable: {error}"))?;
+        let chosen = activation_index(&hop.role, &hop.actions).ok_or_else(|| {
+            MenuWalkError::path(format!(
+                "menu path segment {depth} has no safe activation action"
+            ))
+        })?;
+        let proxies = hop.acc.proxies().await.map_err(|error| {
+            MenuWalkError::action(format!("interface proxies unavailable: {error}"))
+        })?;
         let action = proxies
             .action()
             .await
-            .map_err(|error| anyhow!("Action unavailable: {error}"))?;
+            .map_err(|error| MenuWalkError::action(format!("Action unavailable: {error}")))?;
         let last = depth + 1 == path.len();
         // The final item's action may run a modal dialog before it answers
         // (see `MenuInvoked::unacknowledged`), so its wait is the per-call
@@ -4369,14 +4463,17 @@ async fn invoke_menu_hops<'a>(
             Some(action.do_action(chosen as i32).await)
         };
         let accepted = match reply {
-            Some(answer) => answer.map_err(|error| anyhow!("doAction failed: {error}"))?,
+            Some(answer) => answer
+                .map_err(|error| MenuWalkError::action(format!("doAction failed: {error}")))?,
             None => {
                 dlog!("invoke_menu: final doAction sent but not acknowledged in time");
                 return Ok(false);
             }
         };
         if !accepted {
-            anyhow::bail!("menu path segment {depth} rejected its native action");
+            return Err(MenuWalkError::action(format!(
+                "menu path segment {depth} rejected its native action"
+            )));
         }
         if depth == 0 && !last {
             *opener = Some((hop.oref.clone(), action, chosen as i32));
@@ -4503,7 +4600,7 @@ async fn walked_menu_hop<'a>(
     pid: u32,
     xid: u64,
     path: &[String],
-) -> Result<Option<MenuHop<'a>>> {
+) -> std::result::Result<Option<MenuHop<'a>>, MenuWalkError> {
     let depth = path.len() - 1;
     // The whole application: a GTK menu opens as a top-level of its own,
     // outside the caller's window.
@@ -4513,8 +4610,14 @@ async fn walked_menu_hop<'a>(
         ..WalkOptions::default()
     };
     let collected = collect_visited_bounded_opts(conn, pid, xid, None, None, options)
-        .await?
-        .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
+        .await
+        .map_err(MenuWalkError::accessibility)?
+        .ok_or_else(|| {
+            MenuWalkError::new(
+                MenuWalkFailure::Accessibility,
+                format!("no AT-SPI application for pid {pid}"),
+            )
+        })?;
     let visited = collected.visited;
     let mut matches = exact_menu_path_matches(&visited, path);
     if matches.len() > 1 {
@@ -4535,11 +4638,17 @@ async fn walked_menu_hop<'a>(
     let target_index = match matches.as_slice() {
         [index] => *index,
         [] => return Ok(None),
-        _ => anyhow::bail!("menu path segment {depth} is ambiguous"),
+        _ => {
+            return Err(MenuWalkError::path(format!(
+                "menu path segment {depth} is ambiguous"
+            )))
+        }
     };
     let target = &visited[target_index];
     if target.enabled == Some(false) {
-        anyhow::bail!("menu path segment {depth} is disabled");
+        return Err(MenuWalkError::path(format!(
+            "menu path segment {depth} is disabled"
+        )));
     }
     Ok(Some(MenuHop {
         acc: target.acc.clone(),
@@ -10293,5 +10402,35 @@ mod row_safety_tests {
         // A parent loop ends.
         let looped = |pid: u32| Some(if pid == 5 { 6 } else { 5 });
         assert!(!pid_belongs(Some(5), &[100], looped));
+    }
+}
+
+#[cfg(test)]
+mod menu_walk_error_tests {
+    use super::{MenuWalkError, MenuWalkFailure};
+
+    /// Each kind of stopped walk has its own refusal code; only a path
+    /// problem is menu_path_unavailable.
+    #[test]
+    fn each_menu_walk_failure_has_the_code_of_its_cause() {
+        assert_eq!(MenuWalkFailure::Path.code(), "menu_path_unavailable");
+        assert_eq!(
+            MenuWalkFailure::Accessibility.code(),
+            "accessibility_unavailable"
+        );
+        assert_eq!(MenuWalkFailure::Timeout.code(), "ax_timeout");
+        assert_eq!(MenuWalkFailure::Action.code(), "menu_action_failed");
+    }
+
+    /// An AT-SPI lookup error is an unreachable app, unless it is the app
+    /// lookup's own timeout.
+    #[test]
+    fn an_app_lookup_timeout_is_a_timeout_not_an_unreachable_app() {
+        let timed_out = MenuWalkError::accessibility(anyhow::anyhow!("app_lookup_timeout"));
+        assert_eq!(timed_out.failure, MenuWalkFailure::Timeout);
+        let unreachable =
+            MenuWalkError::accessibility(anyhow::anyhow!("registry root unavailable: closed"));
+        assert_eq!(unreachable.failure, MenuWalkFailure::Accessibility);
+        assert_eq!(unreachable.to_string(), "registry root unavailable: closed");
     }
 }

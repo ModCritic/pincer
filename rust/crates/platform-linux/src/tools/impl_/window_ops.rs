@@ -321,15 +321,96 @@ fn menu_evidence(unacknowledged: bool) -> &'static str {
     }
 }
 
-/// A refused invoke_menu call. The top-level `code` lets the text result
-/// print the refusal once with `[code: ...]`, instead of the message a
-/// second time inside `refusal` (a long label list would show twice).
-fn menu_refusal(message: String) -> ToolResult {
+/// A refused invoke_menu call with the code of its cause. The top-level
+/// `code` lets the text result print the refusal once with `[code: ...]`,
+/// instead of the message a second time inside `refusal` (a long label list
+/// would show twice).
+pub(super) fn menu_refusal(code: &str, message: String) -> ToolResult {
     ToolResult::error(message.clone()).with_structured(json!({
         "status": "refused",
-        "code": "menu_path_unavailable",
-        "refusal": { "code": "menu_path_unavailable", "message": message }
+        "code": code,
+        "refusal": { "code": code, "message": message }
     }))
+}
+
+/// A menu walk that stopped, under its kind's code
+/// ([`crate::atspi::native::MenuWalkFailure::code`]), with `suffix` (a focus
+/// restore that failed) after its message.
+pub(super) fn menu_walk_refusal(
+    error: crate::atspi::native::MenuWalkError,
+    suffix: &str,
+) -> ToolResult {
+    menu_refusal(
+        error.failure.code(),
+        format!("invoke_menu: {error}{suffix}"),
+    )
+}
+
+/// The target could not be activated for the walk, so no menu was touched:
+/// `foreground_unavailable`, or `foreground_timeout` when the error says the
+/// activation timed out.
+pub(super) fn menu_activation_refusal(
+    error: impl std::fmt::Display,
+    code: Option<&str>,
+) -> ToolResult {
+    menu_refusal(
+        code.unwrap_or(crate::input::foreground::CODE_UNAVAILABLE),
+        format!("invoke_menu: target window could not be activated: {error}"),
+    )
+}
+
+/// The refusal for a window_id that list_windows does not list under `pid`,
+/// from what the unfiltered list says: `listed_pid` is `None` when no window
+/// has that id (`window_not_found`), else the pid it is listed with
+/// (`owner_pid_mismatch`; a window listed without a pid cannot be shown to
+/// be `pid`'s either).
+pub(super) fn menu_window_refusal(
+    pid: u32,
+    window_id: u64,
+    listed_pid: Option<Option<u32>>,
+) -> ToolResult {
+    use pincer_core::background_input::refusal_codes::{OWNER_PID_MISMATCH, WINDOW_NOT_FOUND};
+    let (code, message) = match listed_pid {
+        None => (
+            WINDOW_NOT_FOUND,
+            format!(
+                "invoke_menu: window_id {window_id} is not an open window (closed or stale); \
+                 call list_windows for current ids"
+            ),
+        ),
+        Some(Some(owner)) if owner != pid => (
+            OWNER_PID_MISMATCH,
+            format!("invoke_menu: window_id {window_id} belongs to pid {owner}, not pid {pid}"),
+        ),
+        Some(None) => (
+            OWNER_PID_MISMATCH,
+            format!(
+                "invoke_menu: window_id {window_id} is listed without a pid, so it cannot be \
+                 matched to pid {pid}"
+            ),
+        ),
+        Some(Some(_)) => (
+            OWNER_PID_MISMATCH,
+            format!(
+                "invoke_menu: list_windows does not list window_id {window_id} under pid {pid}"
+            ),
+        ),
+    };
+    let mut refusal = menu_refusal(code, message);
+    if let Some(structured) = refusal.structured_content.as_mut() {
+        structured["pid"] = json!(pid);
+        structured["window_id"] = json!(window_id);
+        if let Some(Some(owner)) = listed_pid {
+            structured["owner_pid"] = json!(owner);
+        }
+    }
+    refusal
+}
+
+/// A blocking task that panicked. No refusal code: what it did before the
+/// panic is unknown.
+fn menu_task_failure(what: &str, error: tokio::task::JoinError) -> ToolResult {
+    ToolResult::error(format!("invoke_menu: {what} failed: {error}"))
 }
 
 #[async_trait]
@@ -372,7 +453,7 @@ impl Tool for InvokeMenuTool {
         };
         let path = match normalized_menu_path(input.path) {
             Ok(path) => path,
-            Err(error) => return menu_refusal(error),
+            Err(error) => return menu_refusal("invalid_arguments", error),
         };
         let pid = input.pid;
         let window_id = input.window_id;
@@ -380,13 +461,20 @@ impl Tool for InvokeMenuTool {
             .iter()
             .any(|window| window.xid == window_id && window.pid == Some(pid))
         {
-            return menu_refusal("invoke_menu: window_id does not belong to pid".into());
+            // The pid-filtered list is the check; the unfiltered one only
+            // says why the window is not in it.
+            let listed_pid = crate::wayland::list_windows_dispatch(None)
+                .into_iter()
+                .find(|window| window.xid == window_id)
+                .map(|window| window.pid);
+            return menu_window_refusal(pid, window_id, listed_pid);
         }
 
         if !crate::wayland::is_wayland() && !delivery.is_foreground() {
             let outcome = tokio::task::spawn_blocking(move || {
                 crate::input::focus_guard::guarded(Some(pid), || {
                     crate::atspi::native::invoke_menu_path_in(pid, window_id, &path)
+                        .map_err(anyhow::Error::new)
                 })
             })
             .await;
@@ -421,8 +509,12 @@ impl Tool for InvokeMenuTool {
                         crate::atspi::native::MenuCleanup::StillOpen { .. }
                     ),
                 ),
-                Ok(Err(error)) => menu_refusal(format!("invoke_menu: {error}")),
-                Err(error) => menu_refusal(format!("invoke_menu: blocking task failed: {error}")),
+                // The guard passes the walk's own error through.
+                Ok(Err(error)) => match error.downcast::<crate::atspi::native::MenuWalkError>() {
+                    Ok(walk) => menu_walk_refusal(walk, ""),
+                    Err(error) => ToolResult::error(format!("invoke_menu: {error}")),
+                },
+                Err(error) => menu_task_failure("blocking task", error),
             };
         }
 
@@ -472,25 +564,26 @@ impl Tool for InvokeMenuTool {
             .await;
             let (walked, focus_error) = match outcome {
                 Ok(outcome) => outcome,
-                Err(error) => {
-                    return menu_refusal(format!("invoke_menu: blocking task failed: {error}"))
-                }
+                Err(error) => return menu_task_failure("blocking task", error),
             };
             let not_restored = |error: anyhow::Error| {
                 format!("; the window that had focus before could not be focused again: {error}")
             };
             return match walked {
-                None => menu_refusal(format!(
-                    "invoke_menu: target window could not be activated: {}",
-                    focus_error.map_or_else(
-                        || "no compositor adapter ran the menu walk".to_owned(),
-                        |error| error.to_string()
-                    )
-                )),
-                Some(Err(error)) => menu_refusal(format!(
-                    "invoke_menu: {error}{}",
-                    focus_error.map(not_restored).unwrap_or_default()
-                )),
+                // The guard refused before the walk: nothing was focused or
+                // walked.
+                None => match focus_error {
+                    Some(error) => menu_activation_refusal(
+                        &error,
+                        crate::input::foreground::error_code(&error),
+                    ),
+                    None => {
+                        menu_activation_refusal("no compositor adapter ran the menu walk", None)
+                    }
+                },
+                Some(Err(error)) => {
+                    menu_walk_refusal(error, &focus_error.map(not_restored).unwrap_or_default())
+                }
                 Some(Ok(invoked)) => foreground_result(
                     invoked,
                     &format!(
@@ -508,13 +601,12 @@ impl Tool for InvokeMenuTool {
         {
             Ok(Ok(prior)) => prior,
             Ok(Err(error)) => {
-                return menu_refusal(format!(
-                    "invoke_menu: target window could not be activated: {error}"
-                ))
+                return menu_activation_refusal(
+                    &error,
+                    crate::input::foreground::error_code(&error),
+                )
             }
-            Err(error) => {
-                return menu_refusal(format!("invoke_menu: activation task failed: {error}"))
-            }
+            Err(error) => return menu_task_failure("activation task", error),
         };
 
         let outcome = tokio::task::spawn_blocking(move || {
@@ -528,8 +620,8 @@ impl Tool for InvokeMenuTool {
 
         match outcome {
             Ok(Ok(invoked)) => foreground_result(invoked, "delivery_mode=foreground"),
-            Ok(Err(error)) => menu_refusal(format!("invoke_menu: {error}")),
-            Err(error) => menu_refusal(format!("invoke_menu: blocking task failed: {error}")),
+            Ok(Err(error)) => menu_walk_refusal(error, ""),
+            Err(error) => menu_task_failure("blocking task", error),
         }
     }
 }

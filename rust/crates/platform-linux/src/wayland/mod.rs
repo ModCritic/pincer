@@ -1801,7 +1801,7 @@ fn foreground_adapter(pid: u32, window_id: u64) -> anyhow::Result<Option<Foregro
 /// adapter does), and what works instead. Element-token clicks run each
 /// item's AT-SPI action without activating anything; in the Sway sandbox
 /// they ran GTK3 menus while another window kept focus (2026-12-08).
-fn activation_refusal(pid: u32, window_id: u64, kwin: bool) -> String {
+pub(crate) fn activation_refusal(pid: u32, window_id: u64, kwin: bool) -> String {
     let why = if kwin {
         "the KWin helper identifies windows but cannot focus one".to_owned()
     } else {
