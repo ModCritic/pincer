@@ -9081,11 +9081,21 @@ fn normalized_menu_path(path: Vec<String>) -> Result<Vec<String>, String> {
         .collect()
 }
 
-fn menu_refusal(message: String) -> ToolResult {
+/// A refused invoke_menu call with the code of its cause, at the top level
+/// (so the text result prints it once) and inside `refusal`.
+fn menu_refusal(code: &str, message: String) -> ToolResult {
     ToolResult::error(message.clone()).with_structured(json!({
         "status": "refused",
-        "refusal": { "code": "menu_path_unavailable", "message": message }
+        "code": code,
+        "refusal": { "code": code, "message": message }
     }))
+}
+
+/// Why the blocking part of invoke_menu stopped: the target could not be
+/// activated, or the UIA walk refused.
+enum MenuRunError {
+    Activation(String),
+    Walk(crate::uia::MenuPathError),
 }
 
 /// Activate a window for a visible native-menu operation. Windows may reject
@@ -9137,17 +9147,32 @@ impl Tool for InvokeMenuTool {
         };
         let path = match normalized_menu_path(input.path) {
             Ok(path) => path,
-            Err(error) => return menu_refusal(error),
+            Err(error) => return menu_refusal("invalid_arguments", error),
         };
         let hwnd_value = input.window_id;
         let hwnd = HWND(hwnd_value as usize as *mut _);
         if !unsafe { IsWindow(hwnd) }.as_bool() {
-            return menu_refusal("invoke_menu: window_id is closed, stale, or invalid".into());
+            return menu_refusal(
+                pincer_core::background_input::refusal_codes::WINDOW_NOT_FOUND,
+                "invoke_menu: window_id is closed, stale, or invalid".into(),
+            );
         }
         let mut owner_pid = 0_u32;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)) };
         if owner_pid != input.pid {
-            return menu_refusal("invoke_menu: window_id does not belong to pid".into());
+            let mut refusal = menu_refusal(
+                pincer_core::background_input::refusal_codes::OWNER_PID_MISMATCH,
+                format!(
+                    "invoke_menu: window_id {hwnd_value} belongs to pid {owner_pid}, not pid {}",
+                    input.pid
+                ),
+            );
+            if let Some(structured) = refusal.structured_content.as_mut() {
+                structured["pid"] = json!(input.pid);
+                structured["window_id"] = json!(hwnd_value);
+                structured["owner_pid"] = json!(owner_pid);
+            }
+            return refusal;
         }
 
         let outcome = tokio::task::spawn_blocking(move || {
@@ -9158,7 +9183,7 @@ impl Tool for InvokeMenuTool {
             let prior = unsafe { GetForegroundWindow() };
             let needs_activation = prior != hwnd;
             let used_activation_retry = if needs_activation {
-                activate_window_for_menu(hwnd)?
+                activate_window_for_menu(hwnd).map_err(MenuRunError::Activation)?
             } else {
                 false
             };
@@ -9169,7 +9194,9 @@ impl Tool for InvokeMenuTool {
             if needs_activation && !prior.0.is_null() {
                 let _ = unsafe { crate::input::force_foreground_attached(prior) };
             }
-            result.map(|()| used_activation_retry)
+            result
+                .map(|()| used_activation_retry)
+                .map_err(MenuRunError::Walk)
         })
         .await;
 
@@ -9197,8 +9224,13 @@ impl Tool for InvokeMenuTool {
                 .build()
                 .expect("invoke_menu record is valid"),
             ),
-            Ok(Err(error)) => menu_refusal(error),
-            Err(error) => menu_refusal(format!("invoke_menu: blocking task failed: {error}")),
+            // Nothing was activated or walked.
+            Ok(Err(MenuRunError::Activation(error))) => menu_refusal("foreground_unavailable", error),
+            Ok(Err(MenuRunError::Walk(error))) => {
+                menu_refusal(error.code(), error.message().to_owned())
+            }
+            // No refusal code: what the task did before it panicked is unknown.
+            Err(error) => ToolResult::error(format!("invoke_menu: blocking task failed: {error}")),
         }
     }
 }

@@ -210,40 +210,72 @@ unsafe fn release_walk_nodes(nodes: Vec<UiaNode>) {
     }
 }
 
-unsafe fn invoke_menu_element(element_ptr: usize, final_segment: bool) -> Result<(), String> {
+/// Why a menu path could not be run, for invoke_menu's refusal code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MenuPathError {
+    /// A segment is missing, ambiguous or disabled, or offers no pattern
+    /// Pincer may use (`menu_path_unavailable`).
+    Path(String),
+    /// A segment was found, but its UI Automation pattern call failed
+    /// (`menu_action_failed`). A menu may have opened before that segment.
+    Action(String),
+}
+
+impl MenuPathError {
+    /// The structured refusal code.
+    pub fn code(&self) -> &'static str {
+        match self {
+            MenuPathError::Path(_) => "menu_path_unavailable",
+            MenuPathError::Action(_) => "menu_action_failed",
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            MenuPathError::Path(message) | MenuPathError::Action(message) => message,
+        }
+    }
+}
+
+unsafe fn invoke_menu_element(
+    element_ptr: usize,
+    final_segment: bool,
+) -> Result<(), MenuPathError> {
     let element =
         std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(element_ptr as *mut _));
     if !final_segment {
         if let Ok(pattern) = element.GetCurrentPattern(UIA_ExpandCollapsePatternId) {
             if let Ok(expand) = pattern.cast::<IUIAutomationExpandCollapsePattern>() {
-                return expand
-                    .Expand()
-                    .map_err(|error| format!("ExpandCollapse.Expand failed: {error}"));
+                return expand.Expand().map_err(|error| {
+                    MenuPathError::Action(format!("ExpandCollapse.Expand failed: {error}"))
+                });
             }
         }
     }
     if let Ok(pattern) = element.GetCurrentPattern(UIA_InvokePatternId) {
         if let Ok(invoke) = pattern.cast::<IUIAutomationInvokePattern>() {
-            return invoke
-                .Invoke()
-                .map_err(|error| format!("InvokePattern.Invoke failed: {error}"));
+            return invoke.Invoke().map_err(|error| {
+                MenuPathError::Action(format!("InvokePattern.Invoke failed: {error}"))
+            });
         }
     }
     if final_segment {
         if let Ok(pattern) = element.GetCurrentPattern(UIA_SelectionItemPatternId) {
             if let Ok(selection) = pattern.cast::<IUIAutomationSelectionItemPattern>() {
-                return selection
-                    .Select()
-                    .map_err(|error| format!("SelectionItem.Select failed: {error}"));
+                return selection.Select().map_err(|error| {
+                    MenuPathError::Action(format!("SelectionItem.Select failed: {error}"))
+                });
             }
         }
     }
-    Err("element exposes no usable native menu pattern".into())
+    Err(MenuPathError::Path(
+        "element exposes no usable native menu pattern".into(),
+    ))
 }
 
 /// Resolve and invoke an exact application menu path from fresh UIA state at
 /// every hop. No cached element index survives a menu mutation.
-pub fn invoke_menu_path(hwnd: u64, path: &[String]) -> Result<(), String> {
+pub fn invoke_menu_path(hwnd: u64, path: &[String]) -> Result<(), MenuPathError> {
     for depth in 0..path.len() {
         let result = walk_tree(hwnd, None);
         let matches = exact_menu_path_matches(&result.nodes, &path[..=depth]);
@@ -252,28 +284,39 @@ pub fn invoke_menu_path(hwnd: u64, path: &[String]) -> Result<(), String> {
             [] => {
                 let labels = menu_level_labels(&result.nodes, &path[..depth]);
                 unsafe { release_walk_nodes(result.nodes) };
-                return Err(pincer_core::menu_label::missing_segment_message(
-                    depth, path, &labels,
+                return Err(MenuPathError::Path(
+                    pincer_core::menu_label::missing_segment_message(depth, path, &labels),
                 ));
             }
             _ => {
                 unsafe { release_walk_nodes(result.nodes) };
-                return Err(format!("menu path segment {depth} is ambiguous"));
+                return Err(MenuPathError::Path(format!(
+                    "menu path segment {depth} is ambiguous"
+                )));
             }
         };
         let target = &result.nodes[target_index];
         let error = if target.enabled == Some(false) {
-            Some(format!("menu path segment {depth} is disabled"))
+            Some(MenuPathError::Path(format!(
+                "menu path segment {depth} is disabled"
+            )))
         } else if target.msaa_role.is_some() {
-            Some(format!(
+            Some(MenuPathError::Path(format!(
                 "menu path segment {depth} is exposed only through MSAA, not UI Automation"
-            ))
+            )))
         } else {
             unsafe { invoke_menu_element(target.element_ptr, depth + 1 == path.len()) }.err()
         };
         unsafe { release_walk_nodes(result.nodes) };
         if let Some(error) = error {
-            return Err(format!("menu path segment {depth}: {error}"));
+            return Err(match error {
+                MenuPathError::Path(message) => {
+                    MenuPathError::Path(format!("menu path segment {depth}: {message}"))
+                }
+                MenuPathError::Action(message) => {
+                    MenuPathError::Action(format!("menu path segment {depth}: {message}"))
+                }
+            });
         }
         if depth + 1 != path.len() {
             std::thread::sleep(std::time::Duration::from_millis(80));
@@ -1230,4 +1273,20 @@ fn filter_tree(markdown: &str, query: &str) -> String {
     let mut r = output.join("\n");
     r.push('\n');
     r
+}
+
+#[cfg(test)]
+mod menu_path_error_tests {
+    use super::MenuPathError;
+
+    /// Only a path problem is menu_path_unavailable; a pattern call that
+    /// failed on a segment that was found is menu_action_failed.
+    #[test]
+    fn a_failed_pattern_call_is_not_a_path_problem() {
+        let path = MenuPathError::Path("menu path segment 1 is disabled".into());
+        assert_eq!(path.code(), "menu_path_unavailable");
+        assert_eq!(path.message(), "menu path segment 1 is disabled");
+        let action = MenuPathError::Action("InvokePattern.Invoke failed".into());
+        assert_eq!(action.code(), "menu_action_failed");
+    }
 }
