@@ -9123,10 +9123,10 @@ fn wait_for_menu_mode_end(target: windows::Win32::Foundation::HWND) {
 /// foreground back right after a Notepad item ran left Notepad in front in 3
 /// of 5 calls, each time with the popup still on screen (2026-12-11). So
 /// after an item ran, the restore waits for the target's thread to leave its
-/// menu loop. A refused walk leaves open the menu it opened; when the
-/// foreground does not move while that menu is up, `WM_CANCELMODE` to the
-/// target closes it (it closed a Notepad, WinForms and WPF menu in the same
-/// VM) before the next try.
+/// menu loop. When the foreground does not move while a menu loop is still
+/// running (a refused walk's menu that [`menu_still_open_after_cancel`] could
+/// not close), it posts `WM_CANCELMODE` to the target once more before the
+/// next try.
 fn restore_foreground_after_menu(
     target: windows::Win32::Foundation::HWND,
     prior: windows::Win32::Foundation::HWND,
@@ -9154,6 +9154,18 @@ fn restore_foreground_after_menu(
         }
     }
     false
+}
+
+/// Close the menu a refused walk opened, and say whether a classic menu loop
+/// is still running afterward. `WM_CANCELMODE` to the target closed a
+/// Notepad, WinForms and WPF menu in the Windows 10 21H2 VM (2026-12-11); a
+/// WPF menu has no menu loop to read back.
+fn menu_still_open_after_cancel(target: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CANCELMODE};
+    let _ = unsafe { PostMessageW(target, WM_CANCELMODE, WPARAM(0), LPARAM(0)) };
+    wait_for_menu_mode_end(target);
+    in_menu_mode(target)
 }
 
 /// What a result says when the foreground did not go back to `prior`.
@@ -9248,6 +9260,7 @@ impl Tool for InvokeMenuTool {
             return refusal;
         }
 
+        let pid = input.pid;
         let outcome = tokio::task::spawn_blocking(move || {
             // `HWND` wraps a raw pointer and is intentionally not `Send`.
             // Move the integer handle into the blocking worker and rebuild the
@@ -9263,19 +9276,35 @@ impl Tool for InvokeMenuTool {
             if needs_activation {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            let result = crate::uia::invoke_menu_path(hwnd_value, &path);
+            let mut opened_menu = false;
+            let result = crate::uia::invoke_menu_path(hwnd_value, &path, &mut opened_menu);
+            // A refused path leaves open the menu it opened; close it before
+            // the foreground goes back, as the tool contract says.
+            let left_open = (result.is_err() && opened_menu && menu_still_open_after_cancel(hwnd))
+                .then(|| {
+                    format!(
+                        "; the \"{}\" menu Pincer opened is still open, so pid {pid} is in a menu \
+                         loop until it closes: each press_key escape on window_id {hwnd_value} \
+                         closes one open level, and one more press leaves the menu bar",
+                        pincer_core::untrusted_text::inline(&path[0])
+                    )
+                })
+                .unwrap_or_default();
             let not_returned = (needs_activation
                 && !prior.0.is_null()
                 && !restore_foreground_after_menu(hwnd, prior, result.is_ok()))
             .then(|| foreground_not_returned(prior.0 as usize as u64))
             .unwrap_or_default();
-            Ok((result.map(|()| used_activation_retry), not_returned))
+            Ok((
+                result.map(|()| used_activation_retry),
+                format!("{left_open}{not_returned}"),
+            ))
         })
         .await;
 
         match outcome {
-            Ok(Ok((Ok(used_activation_retry), not_returned))) => ToolResult::text(format!(
-                "Resolved the live native menu path and dispatched its final accessibility action{not_returned}; verify the command's semantic effect from fresh state.",
+            Ok(Ok((Ok(used_activation_retry), notes))) => ToolResult::text(format!(
+                "Resolved the live native menu path and dispatched its final accessibility action{notes}; verify the command's semantic effect from fresh state.",
             ))
             .with_action_record(
                 ActionExecutionRecord::builder(
@@ -9290,7 +9319,7 @@ impl Tool for InvokeMenuTool {
                         .into(),
                 })
                 .detail(format!(
-                    "{}{not_returned}",
+                    "{}{notes}",
                     if used_activation_retry {
                         "target activation required a bounded reserved-key foreground-lock retry"
                     } else {
@@ -9302,8 +9331,8 @@ impl Tool for InvokeMenuTool {
             ),
             // Nothing was activated or walked.
             Ok(Err(error)) => menu_refusal("foreground_unavailable", error),
-            Ok(Ok((Err(error), not_returned))) => {
-                menu_refusal(error.code(), format!("{}{not_returned}", error.message()))
+            Ok(Ok((Err(error), notes))) => {
+                menu_refusal(error.code(), format!("{}{notes}", error.message()))
             }
             // No refusal code: what the task did before it panicked is unknown.
             Err(error) => ToolResult::error(format!("invoke_menu: blocking task failed: {error}")),

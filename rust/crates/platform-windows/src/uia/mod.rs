@@ -367,7 +367,13 @@ const MENU_LEVEL_POLL: std::time::Duration = std::time::Duration::from_millis(50
 
 /// Resolve and invoke an exact application menu path from fresh UIA state at
 /// every hop. No cached element index survives a menu mutation.
-pub fn invoke_menu_path(hwnd: u64, path: &[String]) -> Result<(), MenuPathError> {
+/// `opened_menu` is set once a hop has expanded an entry, so a caller can
+/// close the menu a refused path leaves open.
+pub fn invoke_menu_path(
+    hwnd: u64,
+    path: &[String],
+    opened_menu: &mut bool,
+) -> Result<(), MenuPathError> {
     for depth in 0..path.len() {
         let started = std::time::Instant::now();
         let (result, popup, matches) = loop {
@@ -443,6 +449,7 @@ pub fn invoke_menu_path(hwnd: u64, path: &[String]) -> Result<(), MenuPathError>
             });
         }
         if depth + 1 != path.len() {
+            *opened_menu = true;
             std::thread::sleep(std::time::Duration::from_millis(80));
         }
     }

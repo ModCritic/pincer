@@ -604,7 +604,10 @@ from the popup the previous segment opened, waiting up to 1.5 s for it, and
 compares a classic entry's label without the shortcut UIA puts after a tab, so
 `["Edit", "Undo"]` finds Notepad's `Undo\tCtrl+Z`. It refuses ambiguous,
 missing, or disabled segments (`menu_path_unavailable`) and never falls back
-to pixels. Verify the command's semantic effect afterward. On Windows it
+to pixels. A refused path closes the menu it opened (`WM_CANCELMODE` to the
+window); if a classic menu is still open after that, the refusal says so, and
+each `press_key` escape on the window closes one level, plus one press for the
+menu bar. Verify the command's semantic effect afterward. On Windows it
 activates the target window for the menu walk (unless it is already in front)
 and then gives the previous foreground back, once a classic menu's loop has
 ended; when Windows does not activate the target, the refusal is
