@@ -101,7 +101,15 @@ unsafe fn walk_unsafe(hwnd: u64, budget: &mut WalkBudget) -> UiaTreeResult {
     let mut lines: Vec<(usize, String)> = Vec::new();
     let mut counter = 0usize;
 
-    walk(&root, 0, None, &mut nodes, &mut lines, &mut counter, budget);
+    walk(
+        &root,
+        0,
+        crate::uia::WalkParents::default(),
+        &mut nodes,
+        &mut lines,
+        &mut counter,
+        budget,
+    );
 
     let tree_markdown = render_lines(&lines);
     UiaTreeResult {
@@ -114,7 +122,7 @@ unsafe fn walk_unsafe(hwnd: u64, budget: &mut WalkBudget) -> UiaTreeResult {
 unsafe fn walk(
     acc: &IAccessible,
     depth: usize,
-    parent_index: Option<usize>,
+    parents: crate::uia::WalkParents,
     nodes: &mut Vec<UiaNode>,
     lines: &mut Vec<(usize, String)>,
     counter: &mut usize,
@@ -196,7 +204,8 @@ unsafe fn walk(
                 rect,
                 msaa_role: role_int,
                 depth,
-                parent_element_index: parent_index,
+                parent_element_index: parents.element_index,
+                parent_node: parents.node,
                 in_web_content: false,
             }
         } else {
@@ -216,14 +225,18 @@ unsafe fn walk(
                 rect,
                 msaa_role: role_int,
                 depth,
-                parent_element_index: parent_index,
+                parent_element_index: parents.element_index,
+                parent_node: parents.node,
                 in_web_content: false,
             }
         };
-        // Track this node as the parent_index for its descendants only when
+        // Track this node as the indexed parent for its descendants only when
         // it received an element_index (mirrors what the markdown shows:
         // only indexed rows are addressable).
-        let next_parent = node.element_index.or(parent_index);
+        let child_parents = crate::uia::WalkParents {
+            element_index: node.element_index.or(parents.element_index),
+            node: Some(nodes.len()),
+        };
         lines.push((depth, crate::uia::format_node_line(&node)));
         nodes.push(node);
 
@@ -237,7 +250,7 @@ unsafe fn walk(
                     walk(
                         &child_acc,
                         depth + 1,
-                        next_parent,
+                        child_parents,
                         nodes,
                         lines,
                         counter,
@@ -250,7 +263,7 @@ unsafe fn walk(
     }
 
     // Non-emitting path (filtered out by !is_actionable && !has_content):
-    // still recurse, propagating the same parent_index.
+    // still recurse, propagating the same parents.
     let child_count: i32 = acc.accChildCount().unwrap_or(0);
     for i in 1..=child_count {
         let child_var = VARIANT::from(i);
@@ -259,7 +272,7 @@ unsafe fn walk(
                 walk(
                     &child_acc,
                     depth + 1,
-                    parent_index,
+                    parents,
                     nodes,
                     lines,
                     counter,

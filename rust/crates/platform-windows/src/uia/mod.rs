@@ -90,6 +90,10 @@ pub struct UiaNode {
     /// `element_index` of the nearest actionable ancestor, if any.
     /// Mirrors the markdown's parent-of-this-row.
     pub parent_element_index: Option<usize>,
+    /// Position in the same walk's `nodes` of the nearest ancestor that was
+    /// emitted too, indexed or not; `None` at a walk's root. invoke_menu reads
+    /// it to find the unindexed popup `Menu` a classic Win32 menu entry sits in.
+    pub parent_node: Option<usize>,
     /// True when this node is below a UIA Document control. Browser-owned
     /// consent chrome must never match renderer-controlled descendants.
     pub in_web_content: bool,
@@ -98,6 +102,15 @@ pub struct UiaNode {
 pub struct UiaTreeResult {
     pub tree_markdown: String,
     pub nodes: Vec<UiaNode>,
+}
+
+/// The ancestors a walker hands down to a node's children: the nearest
+/// indexed one ([`UiaNode::parent_element_index`]) and the nearest emitted
+/// one ([`UiaNode::parent_node`]).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WalkParents {
+    pub element_index: Option<usize>,
+    pub node: Option<usize>,
 }
 
 /// Walk the UIA tree for the window with the given HWND.
@@ -109,24 +122,79 @@ fn is_menu_control(control_type: &str) -> bool {
     matches!(control_type, "Menu" | "MenuBar" | "MenuItem")
 }
 
+/// A Windows menu label as a path segment compares with it: the text before
+/// any tab, as [`pincer_core::menu_label::menu_label_key`] reads it. UIA's
+/// Win32 proxy names a classic menu entry with its shortcut after a tab
+/// (`"Undo\tCtrl+Z"` in Notepad's Edit menu, Windows 10 21H2 VM, 2026-12-11),
+/// which a caller does not type.
+fn menu_key(label: &str) -> String {
+    pincer_core::menu_label::menu_label_key(label.split('\t').next().unwrap_or_default())
+}
+
+/// Whether `node_index` can be an open classic Win32 popup menu: a `Menu`
+/// with no menu above it.
+///
+/// A classic Win32 menu (Notepad's, a WinForms `MainMenu`'s) opens each
+/// level in a `#32768` popup window of its own. UI Automation's Win32 proxy
+/// lists that popup as an unindexed `Menu` under the owner window, next to
+/// the menu bar rather than under the entry that opened it, and names it
+/// after that entry; a cascade opens one such `Menu` per level, all children
+/// of the window (`Window > Menu "Options"`, `Window > Menu "Tools"`, `Window
+/// > MenuBar "Application" > MenuItem "Tools"`; Notepad and a WinForms
+/// `MainMenu` in the Windows 10 21H2 VM, 2026-12-11).
+fn is_popup_menu(nodes: &[UiaNode], node_index: usize) -> bool {
+    nodes[node_index].control_type == "Menu" && outermost_menu_ancestor(nodes, node_index).is_none()
+}
+
+/// The outermost menu control above `node_index`, by [`UiaNode::parent_node`].
+fn outermost_menu_ancestor(nodes: &[UiaNode], node_index: usize) -> Option<usize> {
+    let mut outermost = None;
+    let mut current = node_index;
+    // A walk only points a node at an earlier one; the bound keeps a
+    // hand-built list from looping.
+    while let Some(parent) = nodes[current]
+        .parent_node
+        .filter(|&parent| parent < current)
+    {
+        if is_menu_control(&nodes[parent].control_type) {
+            outermost = Some(parent);
+        }
+        current = parent;
+    }
+    outermost
+}
+
+/// The possible popup menus ([`is_popup_menu`]) whose label is `segment`.
+fn popup_menus_labelled(nodes: &[UiaNode], segment: &str) -> Vec<usize> {
+    let key = menu_key(segment);
+    (0..nodes.len())
+        .filter(|&node_index| {
+            is_popup_menu(nodes, node_index)
+                && nodes[node_index].name.as_deref().map(menu_key).as_ref() == Some(&key)
+        })
+        .collect()
+}
+
 /// The labels of the menu nodes from `node_index` up to the root, root
-/// first, as [`pincer_core::menu_label::menu_label_key`] reads them, with
-/// unlabelled menus skipped and repeats next to each other collapsed.
+/// first, as [`menu_key`] reads them, with unlabelled menus skipped and
+/// repeats next to each other collapsed.
+///
+/// `popup` is the popup menu that the entry at the end of `opened` (label
+/// keys) opened, when it opened one: an entry inside it takes `opened` as the
+/// start of its lineage, since the popup sits outside the entry in the tree.
 fn menu_lineage(
     nodes: &[UiaNode],
     by_element_index: &std::collections::HashMap<usize, usize>,
     node_index: usize,
+    opened: &[String],
+    popup: Option<usize>,
 ) -> Vec<String> {
     let mut lineage = Vec::new();
     let mut cursor = Some(node_index);
     while let Some(current) = cursor {
         let ancestor = &nodes[current];
         if is_menu_control(&ancestor.control_type) {
-            if let Some(name) = ancestor
-                .name
-                .as_deref()
-                .map(pincer_core::menu_label::menu_label_key)
-            {
+            if let Some(name) = ancestor.name.as_deref().map(menu_key) {
                 if !name.is_empty() {
                     lineage.push(name);
                 }
@@ -135,6 +203,9 @@ fn menu_lineage(
         cursor = ancestor
             .parent_element_index
             .and_then(|index| by_element_index.get(&index).copied());
+    }
+    if popup.is_some() && outermost_menu_ancestor(nodes, node_index) == popup {
+        lineage.extend(opened.iter().rev().cloned());
     }
     lineage.reverse();
     lineage.dedup();
@@ -149,45 +220,58 @@ fn nodes_by_element_index(nodes: &[UiaNode]) -> std::collections::HashMap<usize,
         .collect()
 }
 
-/// Labels compare as [`pincer_core::menu_label::menu_label_key`] reads them,
-/// so "Save As..." finds "Save As…" here as on every platform.
-fn exact_menu_path_matches(nodes: &[UiaNode], path: &[String]) -> Vec<usize> {
-    use pincer_core::menu_label::menu_label_key;
-    let path: Vec<String> = path.iter().map(|segment| menu_label_key(segment)).collect();
+fn menu_keys(segments: &[String]) -> Vec<String> {
+    segments.iter().map(|segment| menu_key(segment)).collect()
+}
+
+/// The `MenuItem` nodes whose lineage is `path` and whose enabled state is
+/// `enabled` (unknown counts as enabled); `popup` as in [`menu_lineage`],
+/// opened by all of `path` but its last segment. Only a `MenuItem` is a path
+/// segment: an open popup `Menu` carries the label of the entry that opened
+/// it, and would match beside that entry. Labels compare as [`menu_key`]
+/// reads them, so "Save As..." finds "Save As…" here as on every platform.
+fn exact_menu_path_matches(
+    nodes: &[UiaNode],
+    path: &[String],
+    popup: Option<usize>,
+    enabled: bool,
+) -> Vec<usize> {
+    let path = menu_keys(path);
+    let Some((_, opened)) = path.split_last() else {
+        return Vec::new();
+    };
     let by_element_index = nodes_by_element_index(nodes);
     nodes
         .iter()
         .enumerate()
         .filter_map(|(node_index, node)| {
-            if !is_menu_control(&node.control_type)
-                || node.enabled == Some(false)
-                || node.name.as_deref().map(menu_label_key).as_ref() != path.last()
+            if node.control_type != "MenuItem"
+                || (node.enabled != Some(false)) != enabled
+                || node.name.as_deref().map(menu_key).as_ref() != path.last()
             {
                 return None;
             }
-            (menu_lineage(nodes, &by_element_index, node_index) == path).then_some(node_index)
+            (menu_lineage(nodes, &by_element_index, node_index, opened, popup) == path)
+                .then_some(node_index)
         })
         .collect()
 }
 
 /// The labels of the menu entries at path level `prefix.len()` (the ones a
-/// segment there is compared with), in walk order, for the refusal of a
-/// segment that is not found. The previous hop expanded that menu, so its
-/// entries are in the same fresh walk the match looked in.
-fn menu_level_labels(nodes: &[UiaNode], prefix: &[String]) -> Vec<String> {
-    use pincer_core::menu_label::menu_label_key;
-    let prefix: Vec<String> = prefix
-        .iter()
-        .map(|segment| menu_label_key(segment))
-        .collect();
+/// segment there is compared with, without a shortcut after a tab), in walk
+/// order, for the refusal of a segment that is not found; `popup` as in
+/// [`menu_lineage`], opened by `prefix`. The previous hop expanded that menu, so its entries are in the
+/// same fresh walk the match looked in.
+fn menu_level_labels(nodes: &[UiaNode], prefix: &[String], popup: Option<usize>) -> Vec<String> {
+    let prefix = menu_keys(prefix);
     let by_element_index = nodes_by_element_index(nodes);
     nodes
         .iter()
         .enumerate()
-        .filter(|(_, node)| is_menu_control(&node.control_type))
+        .filter(|(_, node)| node.control_type == "MenuItem")
         .filter_map(|(node_index, node)| {
-            let label = node.name.as_deref()?.trim();
-            let lineage = menu_lineage(nodes, &by_element_index, node_index);
+            let label = node.name.as_deref()?.split('\t').next()?.trim();
+            let lineage = menu_lineage(nodes, &by_element_index, node_index, &prefix, popup);
             (!label.is_empty()
                 && lineage.len() == prefix.len() + 1
                 && lineage[..prefix.len()] == prefix[..])
@@ -273,20 +357,64 @@ unsafe fn invoke_menu_element(
     ))
 }
 
+/// How long a hop waits, after the previous one expanded its segment, for the
+/// level that opened to list any entry. A classic Win32 menu shows its popup
+/// after `ExpandCollapse.Expand` returns: a WinForms `MainMenu` popup was not
+/// up yet right after the call and was in a walk that ended about 100 ms
+/// later (Windows 10 21H2 VM, 2026-12-11).
+const MENU_LEVEL_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+const MENU_LEVEL_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Resolve and invoke an exact application menu path from fresh UIA state at
 /// every hop. No cached element index survives a menu mutation.
 pub fn invoke_menu_path(hwnd: u64, path: &[String]) -> Result<(), MenuPathError> {
     for depth in 0..path.len() {
-        let result = walk_tree(hwnd, None);
-        let matches = exact_menu_path_matches(&result.nodes, &path[..=depth]);
+        let started = std::time::Instant::now();
+        let (result, popup, matches) = loop {
+            let result = walk_tree(hwnd, None);
+            // The popup menu, if any, that the previous hop's segment opened.
+            let popups = match path[..depth].last() {
+                Some(expanded) => popup_menus_labelled(&result.nodes, expanded),
+                None => Vec::new(),
+            };
+            if popups.len() > 1 {
+                unsafe { release_walk_nodes(result.nodes) };
+                return Err(MenuPathError::Path(format!(
+                    "menu path segment {depth} is ambiguous: {} open popup menus carry the label of segment {}",
+                    popups.len(),
+                    depth - 1
+                )));
+            }
+            let popup = popups.first().copied();
+            let matches = exact_menu_path_matches(&result.nodes, &path[..=depth], popup, true);
+            // Wait while the level the previous hop opened lists no entry at
+            // all, not for a label that a listed level lacks.
+            let opening = depth > 0
+                && matches.is_empty()
+                && started.elapsed() < MENU_LEVEL_WAIT
+                && menu_level_labels(&result.nodes, &path[..depth], popup).is_empty();
+            if !opening {
+                break (result, popup, matches);
+            }
+            unsafe { release_walk_nodes(result.nodes) };
+            std::thread::sleep(MENU_LEVEL_POLL);
+        };
         let target_index = match matches.as_slice() {
             [index] => *index,
             [] => {
-                let labels = menu_level_labels(&result.nodes, &path[..depth]);
+                let disabled =
+                    !exact_menu_path_matches(&result.nodes, &path[..=depth], popup, false)
+                        .is_empty();
+                let labels = menu_level_labels(&result.nodes, &path[..depth], popup);
                 unsafe { release_walk_nodes(result.nodes) };
-                return Err(MenuPathError::Path(
-                    pincer_core::menu_label::missing_segment_message(depth, path, &labels),
-                ));
+                return Err(MenuPathError::Path(if disabled {
+                    format!(
+                        "menu path segment {depth} \"{}\" is disabled",
+                        pincer_core::untrusted_text::inline(&path[depth])
+                    )
+                } else {
+                    pincer_core::menu_label::missing_segment_message(depth, path, &labels)
+                }));
             }
             _ => {
                 unsafe { release_walk_nodes(result.nodes) };
@@ -296,11 +424,7 @@ pub fn invoke_menu_path(hwnd: u64, path: &[String]) -> Result<(), MenuPathError>
             }
         };
         let target = &result.nodes[target_index];
-        let error = if target.enabled == Some(false) {
-            Some(MenuPathError::Path(format!(
-                "menu path segment {depth} is disabled"
-            )))
-        } else if target.msaa_role.is_some() {
+        let error = if target.msaa_role.is_some() {
             Some(MenuPathError::Path(format!(
                 "menu path segment {depth} is exposed only through MSAA, not UI Automation"
             )))
@@ -471,7 +595,7 @@ unsafe fn walk_tree_unsafe(
     walk_cached_bounded(
         &root_elem,
         0,
-        None,
+        WalkParents::default(),
         false,
         &mut nodes,
         &mut lines,
@@ -686,7 +810,15 @@ unsafe fn walk_root_by_pid(
             }
         };
         walk_cached_bounded(
-            &cached, 0, None, false, nodes, lines, counter, budget, max_depth,
+            &cached,
+            0,
+            WalkParents::default(),
+            false,
+            nodes,
+            lines,
+            counter,
+            budget,
+            max_depth,
         );
     }
 }
@@ -702,7 +834,7 @@ unsafe fn walk_cached(
     walk_cached_bounded(
         element,
         depth,
-        None,
+        WalkParents::default(),
         false,
         nodes,
         lines,
@@ -716,7 +848,7 @@ unsafe fn walk_cached(
 unsafe fn walk_cached_bounded(
     element: &IUIAutomationElement,
     depth: usize,
-    parent_index: Option<usize>,
+    parents: WalkParents,
     in_web_content: bool,
     nodes: &mut Vec<UiaNode>,
     lines: &mut Vec<(usize, String)>,
@@ -730,10 +862,10 @@ unsafe fn walk_cached_bounded(
         return;
     }
 
-    let (control_type, emitted_parent) = emit_cached_node(
+    let (control_type, child_parents) = emit_cached_node(
         element,
         depth,
-        parent_index,
+        parents,
         in_web_content,
         nodes,
         lines,
@@ -748,7 +880,7 @@ unsafe fn walk_cached_bounded(
                 walk_cached_bounded(
                     &child,
                     depth + 1,
-                    emitted_parent,
+                    child_parents,
                     in_web_content || control_type.eq_ignore_ascii_case("Document"),
                     nodes,
                     lines,
@@ -834,7 +966,7 @@ pub fn walk_native_tree(hwnd: u64) -> Result<Vec<UiaNode>, String> {
             &root,
             &cache_req,
             0,
-            None,
+            WalkParents::default(),
             &mut nodes,
             &mut lines,
             &mut counter,
@@ -855,7 +987,7 @@ unsafe fn walk_native_level(
     element: &IUIAutomationElement,
     cache_req: &IUIAutomationCacheRequest,
     depth: usize,
-    parent_index: Option<usize>,
+    parents: WalkParents,
     nodes: &mut Vec<UiaNode>,
     lines: &mut Vec<(usize, String)>,
     counter: &mut usize,
@@ -867,8 +999,8 @@ unsafe fn walk_native_level(
     if !budget.admit() {
         return Err("the native UIA tree exceeded the element budget".to_owned());
     }
-    let (control_type, emitted_parent) =
-        emit_cached_node(element, depth, parent_index, false, nodes, lines, counter);
+    let (control_type, child_parents) =
+        emit_cached_node(element, depth, parents, false, nodes, lines, counter);
     if control_type.eq_ignore_ascii_case("Document") {
         return Ok(());
     }
@@ -884,7 +1016,7 @@ unsafe fn walk_native_level(
             &child,
             cache_req,
             depth + 1,
-            emitted_parent,
+            child_parents,
             nodes,
             lines,
             counter,
@@ -895,16 +1027,16 @@ unsafe fn walk_native_level(
 }
 
 /// Project one cached element into `nodes`/`lines`. Returns its control type
-/// and the parent index its descendants should inherit.
+/// and the parents its descendants should inherit.
 fn emit_cached_node(
     element: &IUIAutomationElement,
     depth: usize,
-    parent_index: Option<usize>,
+    parents: WalkParents,
     in_web_content: bool,
     nodes: &mut Vec<UiaNode>,
     lines: &mut Vec<(usize, String)>,
     counter: &mut usize,
-) -> (String, Option<usize>) {
+) -> (String, WalkParents) {
     let control_type = read_cached_control_type(element);
     let name = read_cached_bstr_name(element);
     let value = read_cached_bstr_value(element);
@@ -926,7 +1058,7 @@ fn emit_cached_node(
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
 
-    let mut emitted_parent: Option<usize> = parent_index;
+    let mut child_parents = parents;
     if is_actionable || has_content {
         let retained: IUIAutomationElement = element.clone();
         let ptr = retained.as_raw() as usize;
@@ -936,7 +1068,7 @@ fn emit_cached_node(
             let idx = *counter;
             *counter += 1;
             let (center_x, center_y, rect) = read_cached_bounding_rect_full(element);
-            emitted_parent = Some(idx);
+            child_parents.element_index = Some(idx);
             UiaNode {
                 element_index: Some(idx),
                 control_type: control_type.clone(),
@@ -953,7 +1085,8 @@ fn emit_cached_node(
                 rect,
                 msaa_role: None,
                 depth,
-                parent_element_index: parent_index,
+                parent_element_index: parents.element_index,
+                parent_node: parents.node,
                 in_web_content,
             }
         } else {
@@ -973,15 +1106,17 @@ fn emit_cached_node(
                 rect: None,
                 msaa_role: None,
                 depth,
-                parent_element_index: parent_index,
+                parent_element_index: parents.element_index,
+                parent_node: parents.node,
                 in_web_content,
             }
         };
 
         lines.push((depth, format_node_line(&node)));
+        child_parents.node = Some(nodes.len());
         nodes.push(node);
     }
-    (control_type, emitted_parent)
+    (control_type, child_parents)
 }
 
 fn read_cached_control_type(element: &IUIAutomationElement) -> String {
@@ -1288,5 +1423,235 @@ mod menu_path_error_tests {
         assert_eq!(path.message(), "menu path segment 1 is disabled");
         let action = MenuPathError::Action("InvokePattern.Invoke failed".into());
         assert_eq!(action.code(), "menu_action_failed");
+    }
+}
+
+#[cfg(test)]
+mod menu_path_tests {
+    use super::{exact_menu_path_matches, menu_level_labels, popup_menus_labelled, UiaNode};
+
+    /// The enabled entries at `path`.
+    fn enabled_at(nodes: &[UiaNode], path: &[String], popup: Option<usize>) -> Vec<usize> {
+        exact_menu_path_matches(nodes, path, popup, true)
+    }
+
+    /// A walk as the UIA walker emits it, from rows in walk order: (depth,
+    /// control type, name, indexed, enabled). Every row is emitted, so a
+    /// row's parent is the nearest earlier row with a smaller depth.
+    fn walk(rows: &[(usize, &str, &str, bool, bool)]) -> Vec<UiaNode> {
+        let mut nodes: Vec<UiaNode> = Vec::new();
+        let mut counter = 0;
+        for &(depth, control_type, name, indexed, enabled) in rows {
+            let parent_node = (0..nodes.len()).rev().find(|&i| nodes[i].depth < depth);
+            let mut cursor = parent_node;
+            let mut parent_element_index = None;
+            while let Some(i) = cursor {
+                if nodes[i].element_index.is_some() {
+                    parent_element_index = nodes[i].element_index;
+                    break;
+                }
+                cursor = nodes[i].parent_node;
+            }
+            let element_index = indexed.then(|| {
+                counter += 1;
+                counter - 1
+            });
+            nodes.push(UiaNode {
+                element_index,
+                control_type: control_type.into(),
+                name: (!name.is_empty()).then(|| name.into()),
+                value: None,
+                automation_id: None,
+                help_text: None,
+                actions: Vec::new(),
+                enabled: Some(enabled),
+                selected: None,
+                element_ptr: 0,
+                center_x: 0,
+                center_y: 0,
+                rect: None,
+                msaa_role: None,
+                depth,
+                parent_element_index,
+                parent_node,
+                in_web_content: false,
+            });
+        }
+        nodes
+    }
+
+    fn path(segments: &[&str]) -> Vec<String> {
+        segments.iter().map(|segment| segment.to_string()).collect()
+    }
+
+    fn named(nodes: &[UiaNode], indexes: Vec<usize>) -> Vec<String> {
+        indexes
+            .into_iter()
+            .map(|i| {
+                format!(
+                    "{}@{}",
+                    nodes[i].name.clone().unwrap_or_default(),
+                    nodes[i].depth
+                )
+            })
+            .collect()
+    }
+
+    /// Notepad with Format open: the popup is a `Menu` beside the menu bar.
+    fn notepad_format_open() -> Vec<UiaNode> {
+        walk(&[
+            (0, "Window", "Untitled - Notepad", false, true),
+            (1, "Menu", "Format", false, true),
+            (2, "MenuItem", "Word Wrap", true, true),
+            (2, "MenuItem", "Font...", true, true),
+            (1, "MenuBar", "Application", false, true),
+            (2, "MenuItem", "File", true, true),
+            (2, "MenuItem", "Format", true, true),
+        ])
+    }
+
+    /// A WinForms MainMenu with Tools > Options open: one `Menu` per level.
+    fn menuapp_options_open() -> Vec<UiaNode> {
+        walk(&[
+            (0, "Window", "MenuApp", false, true),
+            (1, "Menu", "Options", false, true),
+            (2, "MenuItem", "Deep", true, true),
+            (2, "MenuItem", "Other", true, true),
+            (1, "Menu", "Tools", false, true),
+            (2, "MenuItem", "Options", true, true),
+            (2, "MenuItem", "Disabled", false, false),
+            (1, "MenuBar", "Application", false, true),
+            (2, "MenuItem", "File", true, true),
+            (2, "MenuItem", "Tools", true, true),
+            (2, "MenuItem", "Edit", true, true),
+        ])
+    }
+
+    fn popup_for(nodes: &[UiaNode], expanded: &str) -> Option<usize> {
+        let popups = popup_menus_labelled(nodes, expanded);
+        assert!(popups.len() <= 1, "{popups:?}");
+        popups.first().copied()
+    }
+
+    #[test]
+    fn a_classic_popup_entry_takes_the_path_of_the_entry_that_opened_it() {
+        let nodes = notepad_format_open();
+        let popup = popup_for(&nodes, "Format");
+        assert_eq!(popup, Some(1));
+        let found = enabled_at(&nodes, &path(&["Format", "Word Wrap"]), popup);
+        assert_eq!(named(&nodes, found), ["Word Wrap@2"]);
+        let found = enabled_at(&nodes, &path(&["Format", "Font..."]), popup);
+        assert_eq!(named(&nodes, found), ["Font...@2"]);
+        assert_eq!(
+            menu_level_labels(&nodes, &path(&["Format"]), popup),
+            ["Word Wrap", "Font..."]
+        );
+    }
+
+    #[test]
+    fn each_cascade_level_is_found_in_the_popup_its_entry_opened() {
+        let nodes = menuapp_options_open();
+        let found = enabled_at(
+            &nodes,
+            &path(&["Tools", "Options", "Deep"]),
+            popup_for(&nodes, "Options"),
+        );
+        assert_eq!(named(&nodes, found), ["Deep@2"]);
+        let found = enabled_at(
+            &nodes,
+            &path(&["Tools", "Options"]),
+            popup_for(&nodes, "Tools"),
+        );
+        assert_eq!(named(&nodes, found), ["Options@2"]);
+        // A disabled entry is listed but never matched.
+        assert_eq!(
+            menu_level_labels(&nodes, &path(&["Tools"]), popup_for(&nodes, "Tools")),
+            ["Options", "Disabled"]
+        );
+        let disabled = path(&["Tools", "Disabled"]);
+        let tools = popup_for(&nodes, "Tools");
+        assert!(enabled_at(&nodes, &disabled, tools).is_empty());
+        let off = exact_menu_path_matches(&nodes, &disabled, tools, false);
+        assert_eq!(named(&nodes, off), ["Disabled@2"]);
+    }
+
+    #[test]
+    fn a_popup_named_for_another_entry_does_not_hold_the_next_level() {
+        let nodes = notepad_format_open();
+        assert_eq!(popup_for(&nodes, "File"), None);
+        assert!(enabled_at(&nodes, &path(&["File", "Word Wrap"]), None).is_empty());
+        assert!(menu_level_labels(&nodes, &path(&["File"]), None).is_empty());
+    }
+
+    #[test]
+    fn an_open_popup_is_not_a_segment_and_a_menu_bar_is_not_an_entry() {
+        // A popup left open still carries its entry's label.
+        let nodes = notepad_format_open();
+        let found = enabled_at(&nodes, &path(&["Format"]), None);
+        assert_eq!(named(&nodes, found), ["Format@2"]);
+        let closed = walk(&[
+            (0, "Window", "MenuApp", false, true),
+            (1, "MenuBar", "System", false, true),
+            (2, "MenuItem", "System", true, true),
+            (1, "MenuBar", "Application", false, true),
+            (2, "MenuItem", "File", true, true),
+            (2, "MenuItem", "Tools", true, true),
+        ]);
+        assert_eq!(
+            menu_level_labels(&closed, &[], None),
+            ["System", "File", "Tools"]
+        );
+    }
+
+    #[test]
+    fn nested_entries_still_match_by_their_own_ancestors() {
+        // WPF: a submenu's entries are children of the entry that opens it.
+        let nodes = walk(&[
+            (0, "Window", "Harness", false, true),
+            (1, "MenuItem", "Window", true, true),
+            (2, "MenuItem", "Arrange", true, true),
+            (3, "MenuItem", "Left", true, true),
+        ]);
+        assert_eq!(popup_for(&nodes, "Arrange"), None);
+        let found = enabled_at(&nodes, &path(&["Window", "Arrange", "Left"]), None);
+        assert_eq!(named(&nodes, found), ["Left@3"]);
+        assert_eq!(
+            menu_level_labels(&nodes, &path(&["Window", "Arrange"]), None),
+            ["Left"]
+        );
+    }
+
+    #[test]
+    fn a_menu_inside_another_menu_is_not_a_popup() {
+        let nodes = walk(&[
+            (0, "Window", "App", false, true),
+            (1, "MenuBar", "Application", false, true),
+            (2, "Menu", "Format", false, true),
+            (3, "MenuItem", "Word Wrap", true, true),
+        ]);
+        assert!(popup_menus_labelled(&nodes, "Format").is_empty());
+    }
+
+    #[test]
+    fn a_shortcut_after_a_tab_is_not_part_of_the_label() {
+        // Notepad's Edit menu: the proxy names entries "Undo\tCtrl+Z".
+        let nodes = walk(&[
+            (0, "Window", "Untitled - Notepad", false, true),
+            (1, "Menu", "Edit", false, true),
+            (2, "MenuItem", "Undo\tCtrl+Z", false, false),
+            (2, "MenuItem", "Find...\tCtrl+F", true, true),
+            (1, "MenuBar", "Application", false, true),
+            (2, "MenuItem", "Edit", true, true),
+        ]);
+        let edit = popup_for(&nodes, "Edit");
+        let hit = enabled_at(&nodes, &path(&["Edit", "Find…"]), edit);
+        assert_eq!(named(&nodes, hit), ["Find...\tCtrl+F@2"]);
+        assert_eq!(
+            menu_level_labels(&nodes, &path(&["Edit"]), edit),
+            ["Undo", "Find..."]
+        );
+        assert!(enabled_at(&nodes, &path(&["Edit", "Undo"]), edit).is_empty());
+        let off = exact_menu_path_matches(&nodes, &path(&["Edit", "Undo"]), edit, false);
+        assert_eq!(named(&nodes, off), ["Undo\tCtrl+Z@2"]);
     }
 }

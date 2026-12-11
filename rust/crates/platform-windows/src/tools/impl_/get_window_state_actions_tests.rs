@@ -19,6 +19,7 @@ fn node(actions: Vec<String>) -> UiaNode {
         msaa_role: None,
         depth: 0,
         parent_element_index: None,
+        parent_node: None,
         in_web_content: false,
     }
 }

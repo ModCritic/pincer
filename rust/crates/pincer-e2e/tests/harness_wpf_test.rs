@@ -2046,7 +2046,9 @@ fn harness_wpf_invoke_menu_live_path() {
             assert!(
                 refused.structured()["refusal"]["message"]
                     .as_str()
-                    .is_some_and(|message| message.contains("path segment 2 was not found")),
+                    .is_some_and(|message| {
+                        message.contains("path segment 2 \"Missing\" was not found")
+                    }),
                 "{}",
                 refused.raw
             );

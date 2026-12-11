@@ -597,14 +597,20 @@ intent. For a known application-menu hierarchy, prefer `invoke_menu`:
 
 It uses `ExpandCollapsePattern` at intermediate hops and `InvokePattern` or
 `SelectionItemPattern` at the leaf, resolving the live UIA hierarchy again
-after every expansion. It refuses ambiguous, missing, or disabled segments
-(`menu_path_unavailable`) and never falls back to pixels. Verify the command's
-semantic effect afterward. On Windows it activates the target window for the
-menu walk (unless it is already in front) and then gives the previous
-foreground back, once a classic menu's loop has ended; when Windows does not
-activate the target, the refusal is `foreground_unavailable`, and when Windows
-does not give the foreground back, the result says so and names that window. A
-pattern call that fails on a segment it found is `menu_action_failed`.
+after every expansion. That covers WPF menus and classic Win32 menus
+(Notepad's, a WinForms `MainMenu`'s). A classic menu opens each level as a
+popup that UIA lists beside the menu bar; `invoke_menu` reads the next level
+from the popup the previous segment opened, waiting up to 1.5 s for it, and
+compares a classic entry's label without the shortcut UIA puts after a tab, so
+`["Edit", "Undo"]` finds Notepad's `Undo\tCtrl+Z`. It refuses ambiguous,
+missing, or disabled segments (`menu_path_unavailable`) and never falls back
+to pixels. Verify the command's semantic effect afterward. On Windows it
+activates the target window for the menu walk (unless it is already in front)
+and then gives the previous foreground back, once a classic menu's loop has
+ended; when Windows does not activate the target, the refusal is
+`foreground_unavailable`, and when Windows does not give the foreground back,
+the result says so and names that window. A pattern call that fails on a
+segment it found is `menu_action_failed`.
 
 ### `(x, y)` mode (element px action / pixel)
 
