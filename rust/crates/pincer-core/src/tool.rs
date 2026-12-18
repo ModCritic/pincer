@@ -205,6 +205,15 @@ impl ToolDef {
                 .expect("tool list entry is an object")
                 .insert("outputSchema".into(), output_schema);
         }
+        if ALWAYS_LOAD_TOOLS.contains(&self.name.as_str()) {
+            entry
+                .as_object_mut()
+                .expect("tool list entry is an object")
+                .insert(
+                    "_meta".into(),
+                    serde_json::json!({"anthropic/alwaysLoad": true}),
+                );
+        }
         entry
     }
 }
@@ -666,6 +675,27 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
 /// only the new name, and its result ends with a one-line deprecation note.
 /// To be removed in a future release.
 pub const RENAMED_TOOLS: &[(&str, &str)] = &[("run_actions", crate::batch_tools::RUN_STEPS_TOOL)];
+
+/// Tools whose tools/list entry carries `_meta: {"anthropic/alwaysLoad": true}`. Claude Code
+/// otherwise defers every MCP tool behind its ToolSearch tool, which costs the model one extra
+/// turn before its first Pincer call; with the key it loads these definitions with the
+/// session. They are the find, read, act and verify steps most tasks start with. Other MCP
+/// clients ignore the key.
+pub const ALWAYS_LOAD_TOOLS: &[&str] = &[
+    "list_windows",
+    "list_apps",
+    "launch_app",
+    "get_window_state",
+    "run_steps",
+    "invoke_menu",
+    "click",
+    "type_text",
+    "press_key",
+    "hotkey",
+    "bring_to_front",
+    "set_window_frame",
+    "verify_state",
+];
 
 /// `~/.pincer/config.json` key that turns `run_script` off when `true`.
 pub const DISABLE_CONFIG_KEY: &str = "disable_run_script";
@@ -7586,6 +7616,29 @@ mod capability_tests {
                 .and_then(|v| v.as_array())
                 .expect("capabilities must be present even if empty");
             assert!(caps.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_always_load_tools_carry_the_always_load_meta() {
+        let def = |name: &str| ToolDef {
+            name: name.into(),
+            description: "d".into(),
+            input_schema: serde_json::json!({"type":"object","properties":{}}),
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        };
+        for name in ALWAYS_LOAD_TOOLS {
+            assert_eq!(
+                def(name).to_list_entry()["_meta"]["anthropic/alwaysLoad"],
+                true,
+                "{name}"
+            );
+        }
+        for name in ["zoom", "start_recording", "browser_click", "get_config"] {
+            assert!(def(name).to_list_entry().get("_meta").is_none(), "{name}");
         }
     }
 
