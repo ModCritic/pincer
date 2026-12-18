@@ -17,7 +17,9 @@ tested with Claude; see [Optimized for Claude](#optimized-for-claude).
 
 Pincer is a fork of Cua Driver, taken from `libs/cua-driver` in
 [trycua/cua](https://github.com/trycua/cua) at commit `e6a244a8d`. It is
-licensed under the MIT License; see [LICENSE](LICENSE).
+licensed under the MIT License; see [LICENSE](LICENSE). The exceptions are the
+Pincer logo, the app icon and the social preview image, which are Copyright (c)
+2026 Asterkazika LLC, All Rights Reserved; see [NOTICE](NOTICE).
 
 Everything upstream named `cua-driver` is renamed: the binary and CLI are
 `pincer`, the crates are `pincer-*`, environment variables start with

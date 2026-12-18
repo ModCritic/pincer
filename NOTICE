@@ -1,0 +1,17 @@
+The Pincer logo, the app icon and the social preview image are Copyright (c)
+2026 Asterkazika LLC. All Rights Reserved. The MIT License in LICENSE does not
+cover these files:
+
+  docs/pincer-logo.svg
+  docs/pincer-app-icon.svg
+  docs/social-preview.svg
+  docs/social-preview.png
+  rust/scripts/PincerBundle/Contents/Resources/AppIcon.icns
+
+They are in this repository for Pincer's own README, GitHub repository and
+macOS app bundle. Using them for anything else needs permission from
+Asterkazika LLC, and a fork should use images of its own.
+
+The social preview draws Pincer's default agent cursor. The cursor's artwork is
+defined in rust/crates/cursor-overlay/assets/build_default_theme.py and is
+under the MIT License with the rest of the code.
