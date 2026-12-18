@@ -676,8 +676,8 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
 /// To be removed in a future release.
 pub const RENAMED_TOOLS: &[(&str, &str)] = &[("run_actions", crate::batch_tools::RUN_STEPS_TOOL)];
 
-/// Tools whose tools/list entry carries `_meta: {"anthropic/alwaysLoad": true}`. Claude Code
-/// otherwise defers every MCP tool behind its ToolSearch tool, which costs the model one extra
+/// Tools whose tools/list entry carries `_meta: {"anthropic/alwaysLoad": true}`. By default
+/// Claude Code defers every MCP tool behind its ToolSearch tool, which costs the model one extra
 /// turn before its first Pincer call; with the key it loads these definitions with the
 /// session. They are the find, read, act and verify steps most tasks start with. Other MCP
 /// clients ignore the key.
