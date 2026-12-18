@@ -81,9 +81,10 @@ impl Tool for ListAppsTool {
             name: "list_apps".into(),
             description: "List apps, running and installed: every running process (from /proc, \
                 daemons included) and every XDG `.desktop` entry without `NoDisplay` or \
-                `Hidden`. An entry whose launcher matches a running process by basename, or \
-                whose WM_CLASS one of its windows carries, is merged into one record with \
-                `running: true`. Narrow the list with `app`. Each record:\n\
+                `Hidden`. A running process whose basename matches an entry's launcher, or \
+                that owns a window carrying the entry's WM_CLASS, is merged with that entry \
+                into one record with `running: true`; each instance is its own record. \
+                Narrow the list with `app`. Each record:\n\
                 - running: a process is live (pid is 0 when false).\n\
                 - active: always false on Linux.\n\
                 - kind: `desktop` for a `.desktop` entry.\n\
@@ -116,16 +117,21 @@ impl Tool for ListAppsTool {
             // runs `soffice.bin`, `google-chrome` runs `chrome`, `gnome-terminal`
             // hands off to `gnome-terminal-server`) never matches by
             // basename. Its top-level windows still carry its WM_CLASS, so
-            // owning one is what makes it running.
-            let by_window: std::collections::HashMap<usize, u32> = installed
+            // owning one is what makes it running. Every process that owns
+            // one counts: two instances of such an app are two records under
+            // its name, each with its own windows.
+            let by_window: std::collections::HashMap<usize, Vec<u32>> = installed
                 .iter()
                 .enumerate()
                 .filter_map(|(i, app)| {
-                    windows
+                    let mut pids: Vec<u32> = windows
                         .iter()
-                        .find(|w| w.pid.is_some() && app.owns_window_class(&w.app_name))
-                        .and_then(|w| w.pid)
-                        .map(|pid| (i, pid))
+                        .filter(|w| app.owns_window_class(&w.app_name))
+                        .filter_map(|w| w.pid)
+                        .collect();
+                    pids.sort_unstable();
+                    pids.dedup();
+                    (!pids.is_empty()).then_some((i, pids))
                 })
                 .collect();
 
@@ -162,7 +168,7 @@ impl Tool for ListAppsTool {
                     .or_else(|| {
                         by_window
                             .iter()
-                            .filter(|(_, pid)| **pid == p.pid)
+                            .filter(|(_, pids)| pids.contains(&p.pid))
                             .map(|(idx, _)| *idx)
                             .min()
                     });
@@ -219,7 +225,7 @@ impl Tool for ListAppsTool {
                 // One process can own windows of several entries (a single
                 // `soffice.bin` showing Calc and Writer): each entry with a
                 // window is running under its own id.
-                let window_pid = by_window.get(&i).copied();
+                let window_pid = by_window.get(&i).and_then(|pids| pids.first().copied());
                 let owned: Vec<Value> = windows
                     .iter()
                     .filter(|w| w.pid.is_some() && w.pid == window_pid)
