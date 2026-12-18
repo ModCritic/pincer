@@ -2,6 +2,12 @@
 
 use super::*;
 
+/// `list_windows`' `app` filter on Linux, which also matches desktop-entry names.
+const LINUX_LIST_WINDOWS_APP_FILTER_DESCRIPTION: &str = "Only windows of apps whose name contains \
+    this text (case-insensitive): the app name the window carries, or the name of a desktop entry \
+    that owns the window's class (the name list_apps shows). Prefer this or `pid` over an \
+    unfiltered call, which returns every window on the host.";
+
 // ── list_apps ────────────────────────────────────────────────────────────────
 
 pub struct ListAppsTool;
@@ -386,7 +392,7 @@ impl Tool for ListWindowsTool {
                 `pid`: an unfiltered call lists every window on the host.".into(),
             input_schema: json!({"type":"object","properties":{
                 "pid":{"type":"integer","description":"Only list windows owned by this process ID."},
-                "app":{"type":"string","description":pincer_core::tool_args::LIST_WINDOWS_APP_FILTER_DESCRIPTION},
+                "app":{"type":"string","description":LINUX_LIST_WINDOWS_APP_FILTER_DESCRIPTION},
                 "on_screen_only":{"type":"boolean","description":"When true, filter to visible windows only. Default false."}
             },"additionalProperties":false}),
             read_only: true, destructive: false, idempotent: true, open_world: false,
@@ -408,8 +414,24 @@ impl Tool for ListWindowsTool {
             windows.retain(|window| window.is_on_screen);
         }
         if let Some(filter) = args.opt_str("app") {
+            // The name people use for an app (a desktop entry's `Name=`) often differs from
+            // the app name its windows carry (their WM_CLASS). A window also passes when a
+            // desktop entry whose name matches the filter owns its class, the same join
+            // list_apps makes.
+            let named = {
+                let filter = filter.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    crate::installed_apps::list_installed_apps()
+                        .into_iter()
+                        .filter(|app| pincer_core::tool_args::app_filter_matches(&filter, &app.name, None))
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default()
+            };
             windows.retain(|window| {
                 pincer_core::tool_args::app_filter_matches(&filter, &window.app_name, None)
+                    || named.iter().any(|app| app.owns_window_class(&window.app_name))
             });
         }
         if crate::wayland::is_wayland() {
