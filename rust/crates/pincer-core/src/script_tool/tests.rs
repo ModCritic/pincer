@@ -335,6 +335,48 @@ async fn an_endless_loop_stops_at_the_wall_time_limit() {
 }
 
 #[tokio::test]
+async fn an_endless_chain_of_awaits_stops_at_the_wall_time_limit() {
+    let harness = Harness::new();
+    let started = Instant::now();
+    let result = harness
+        .run_with(json!({"script": "while (true) await 0;", "timeout_ms": 300}))
+        .await;
+    assert_eq!(
+        structured(&result)["error"]["kind"],
+        "timeout",
+        "{}",
+        text(&result)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_job_that_throws_does_not_end_the_script() {
+    let harness = Harness::new();
+    // The promise `then` returns is this constructor's, whose resolve
+    // function throws outside of any promise.
+    let result = harness
+        .run(
+            "let thrown = 0;\n\
+             const boom = () => { thrown++; throw new Error('in a job'); };\n\
+             function Loud(executor) { executor(boom, boom); }\n\
+             const promise = Promise.resolve(1);\n\
+             promise.constructor = { [Symbol.species]: Loud };\n\
+             promise.then(() => 1);\n\
+             promise.then(() => 2);\n\
+             for (let i = 0; i < 5; i++) await 0;\n\
+             return thrown;",
+        )
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(structured(&result)["value"], 2, "{}", text(&result));
+}
+
+#[tokio::test]
 async fn memory_and_stack_are_bounded() {
     let harness = Harness::new();
     let result = harness

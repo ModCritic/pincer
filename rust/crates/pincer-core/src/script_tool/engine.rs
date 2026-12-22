@@ -265,17 +265,12 @@ fn run_inner(
 
     // Every await resolves synchronously (driver calls block this thread),
     // so draining the job queue runs the script to its end.
-    loop {
-        match runtime.execute_pending_job() {
-            Ok(true) => continue,
-            Ok(false) => break,
-            Err(_) => {
-                if let Some(failure) = stop_reason(cancel, deadline) {
-                    return Err(failure);
-                }
-                // An exception escaping a job is reported through __settle;
-                // keep draining.
-            }
+    // Draining stops at a job that threw. An exception escaping a job is
+    // reported through __settle, so go on with the jobs left unless the script
+    // was stopped.
+    while context.with(|ctx| ctx.drain_jobs()).is_err() {
+        if let Some(failure) = stop_reason(cancel, deadline) {
+            return Err(failure);
         }
     }
 

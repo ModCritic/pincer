@@ -81,7 +81,7 @@ hmac = { workspace = true }
 jsonschema = { version = "0.46", default-features = false }
 # Temporary files and directories.
 tempfile = "3"
-rquickjs = { version = "0.14", default-features = false, features = ["std"], optional = true }
+rquickjs = { version = "0.15", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

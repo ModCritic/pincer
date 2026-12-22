@@ -226,9 +226,9 @@ crates.io at the versions listed; Pincer's own files are not affected.
 | regex-automata | 0.4.14 | MIT OR Apache-2.0 | MIT |
 | regex-syntax | 0.8.10 | MIT OR Apache-2.0 | MIT |
 | regorus | 0.10.1 | MIT AND Apache-2.0 AND BSD-3-Clause | MIT AND Apache-2.0 AND BSD-3-Clause |
-| rquickjs | 0.14.0 | MIT | MIT |
-| rquickjs-core | 0.14.0 | MIT | MIT |
-| rquickjs-sys | 0.14.0 | MIT | MIT |
+| rquickjs | 0.15.0 | MIT | MIT |
+| rquickjs-core | 0.15.0 | MIT | MIT |
+| rquickjs-sys | 0.15.0 | MIT | MIT |
 | rustix | 1.1.4 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | MIT |
 | ryu | 1.0.23 | Apache-2.0 OR BSL-1.0 | Apache-2.0 |
 | schemars | 1.2.1 | MIT | MIT |
@@ -6250,7 +6250,7 @@ Some files are licensed Apache-2.0 (LICENSE-2.0.txt).
    limitations under the License.
 ```
 
-### rquickjs 0.14.0
+### rquickjs 0.15.0
 
 ```text
 MIT License
@@ -6277,13 +6277,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### rquickjs-core 0.14.0
+### rquickjs-core 0.15.0
 
 ```text
 (The published crate ships no license file. License: MIT. Source: https://github.com/DelSkayn/rquickjs.git.)
 ```
 
-### rquickjs-sys 0.14.0 (quickjs/LICENSE)
+### rquickjs-sys 0.15.0 (quickjs/LICENSE)
 
 ```text
 The MIT License (MIT)
@@ -6312,7 +6312,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### rquickjs-sys 0.14.0 (vendor/wasi-libc/NOTICE.md)
+### rquickjs-sys 0.15.0 (vendor/wasi-libc/NOTICE.md)
 
 ```text
 # Vendored wasi-libc
