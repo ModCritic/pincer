@@ -8,10 +8,13 @@
 //!   THIRD_PARTY_NOTICES.md)
 //! - `trajectory` — the motion styles, timing and effect geometry, which live
 //!   in the `pincer-cursor-motion` crate (shared with upstream's `@trycua/cursor-motion` web package)
+//! - `annotation` — drawings a model puts on the user's screen: their shapes, painter
+//!   and the rule that says when a focus change ends them
 //! - `OverlayCommand` — messages sent from MCP tools to the overlay thread
 //! - `SurfaceFit` — keeps each platform's overlay surface fitted to the live
 //!   display geometry, so screen-coordinate cursors stay on the pointer
 
+pub mod annotation;
 pub mod badge_glyphs;
 pub mod badge_mode;
 pub mod bezier;

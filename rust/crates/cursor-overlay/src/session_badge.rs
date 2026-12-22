@@ -126,7 +126,7 @@ pub const fn session_badge_extents() -> BadgeExtents {
     }
 }
 
-fn font() -> Option<&'static fontdue::Font> {
+pub(crate) fn font() -> Option<&'static fontdue::Font> {
     static FONT: OnceLock<Option<fontdue::Font>> = OnceLock::new();
     FONT.get_or_init(|| {
         fontdue::Font::from_bytes(
@@ -142,21 +142,21 @@ fn font() -> Option<&'static fontdue::Font> {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct TextBounds {
-    min_x: f32,
-    min_y: f32,
-    width: f32,
-    height: f32,
+pub(crate) struct TextBounds {
+    pub(crate) min_x: f32,
+    pub(crate) min_y: f32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
 }
 
-fn text_layout(font: &fontdue::Font, text: &str, font_size: f32) -> Layout {
+pub(crate) fn text_layout(font: &fontdue::Font, text: &str, font_size: f32) -> Layout {
     let mut layout = Layout::new(CoordinateSystem::PositiveYDown);
     layout.reset(&LayoutSettings::default());
     layout.append(&[font], &TextStyle::new(text, font_size, 0));
     layout
 }
 
-fn text_bounds(layout: &Layout) -> Option<TextBounds> {
+pub(crate) fn text_bounds(layout: &Layout) -> Option<TextBounds> {
     let glyphs = layout.glyphs();
     if glyphs.is_empty() {
         return None;
@@ -259,7 +259,7 @@ pub fn sanitize_session_label(input: &str) -> Option<String> {
 /// The H is laid out rather than taken from the line metrics because the
 /// layout puts the baseline on the next whole pixel below the ascent (10.17
 /// becomes 11 at 10.5 px), which left cap-height text about 1 px low.
-fn centered_origin_y(
+pub(crate) fn centered_origin_y(
     font: &fontdue::Font,
     bounds: TextBounds,
     font_size: f32,
@@ -274,7 +274,7 @@ fn centered_origin_y(
     (center_y - ink.height * 0.5 - ink.min_y).round()
 }
 
-fn rounded_rect(rect: Rect, radius: f32) -> Option<Path> {
+pub(crate) fn rounded_rect(rect: Rect, radius: f32) -> Option<Path> {
     const K: f32 = 0.552_284_8;
     let x = rect.x();
     let y = rect.y();
@@ -387,7 +387,7 @@ fn solid_paint(rgb: [u8; 3], alpha: f32) -> Paint<'static> {
     }
 }
 
-fn fill(pixmap: &mut Pixmap, path: &Path, rgb: [u8; 3], alpha: f32) {
+pub(crate) fn fill(pixmap: &mut Pixmap, path: &Path, rgb: [u8; 3], alpha: f32) {
     pixmap.fill_path(
         path,
         &solid_paint(rgb, alpha),
@@ -425,7 +425,7 @@ fn paint_diffuse_glow(
 }
 
 /// Paint `text` with its layout origin at `origin`.
-fn paint_text(
+pub(crate) fn paint_text(
     pixmap: &mut Pixmap,
     font: &fontdue::Font,
     text: &str,

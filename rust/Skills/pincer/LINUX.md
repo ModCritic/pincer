@@ -288,6 +288,24 @@ takes a `region` in the pixels of the last desktop image it returned
 of the screen; its `capture_id` maps the cropped pixels back for the next
 desktop action.
 
+**Showing the user something.** On X11, `annotate_screen` draws over one
+window for the user to look at: `circle` and `box` surround their target,
+`arrow` points at it, and `line`, `freehand` and `text` go where you put them.
+Any shape but `text` takes a `text` label too. Place shapes by
+`element_token` where you can; `x`, `y`, `width`, `height` and `points` are
+pixels of the window's latest `get_window_state` screenshot. `color` and
+`size` (brush width in screen pixels) apply to the whole call or to one shape.
+Clicks go through the drawing, it moves with the window, and the parts other
+windows cover stay hidden. It ends when the user focuses a window that is
+neither the drawn-on one nor the one that had the focus when it was drawn,
+when the window closes or is resized, when the session ends, or when you call
+the tool again (`add:true` keeps the earlier drawing, `shapes:[]` removes it).
+It does not follow content that scrolls, so draw again after scrolling. The
+result is a capture of the window with the drawing painted on it;
+your `get_window_state`, `zoom` and `get_desktop_state` leave the drawing out,
+but a desktop capture by another Pincer process shows it.
+Wayland sessions do not offer the tool.
+
 **Cross-application drops.** A background click or drag by the virtual pointer
 (`mpx_pointer`) whose point lies over another application's window (a drag
 dropped onto VLC) reports that window's title change and the windows its pid

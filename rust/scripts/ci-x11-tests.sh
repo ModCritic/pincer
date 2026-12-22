@@ -27,6 +27,12 @@ CARGO=${CARGO:-cargo}
 
 # Ignored platform-linux lib tests this lane runs.
 lib_tests=(
+    annotation_overlay::tests::a_capture_an_agent_reads_has_no_drawing_in_it
+    annotation_overlay::tests::a_covering_window_hides_the_part_under_it
+    annotation_overlay::tests::a_drawing_ends_when_a_third_window_keeps_the_focus
+    annotation_overlay::tests::a_drawing_hides_with_its_window_and_ends_when_that_changes_or_closes
+    annotation_overlay::tests::a_drawing_shows_lets_clicks_through_and_follows_its_window
+    annotation_overlay::tests::a_new_drawing_replaces_the_earlier_one_unless_it_adds
     atspi::native::hit_test::tests::x11_point_cover_names_the_window_on_top
     capture::tests::desktop_capture_does_not_wait_on_a_hung_import
     capture::tests::live_directcolor_capture_tracks_window_colormap

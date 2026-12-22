@@ -500,6 +500,7 @@ pub(super) fn capture_window_image(
     pid: u32,
     overlays: &WindowOverlays,
 ) -> anyhow::Result<pincer_core::image_utils::CapturedImage> {
+    let _drawings = crate::annotation_overlay::hide_for_capture(overlays.covers_window);
     if overlays.covers_window {
         overlays
             .window_rect

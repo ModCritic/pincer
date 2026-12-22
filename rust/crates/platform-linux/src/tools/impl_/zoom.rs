@@ -88,6 +88,7 @@ impl Tool for ZoomTool {
         let (x1, y1, x2, y2) = (x1 * scale, y1 * scale, x2 * scale, y2 * scale);
         let state = self.state.clone();
         let result = tokio::task::spawn_blocking(move || {
+            let _drawings = crate::annotation_overlay::hide_for_capture(false);
             // Route through the Wayland-aware window capture dispatcher so
             // pure-Wayland sessions surface a typed "per-window capture not
             // supported yet" error instead of accidentally calling the

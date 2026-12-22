@@ -40,6 +40,7 @@ mod toolkit;
 mod window_target;
 
 // The tools: one module per tool or family of tools.
+mod annotate;
 mod capture_series;
 mod click;
 mod click_gestures;
@@ -58,6 +59,7 @@ mod window_ops;
 mod window_state;
 mod zoom;
 
+use self::annotate::*;
 use self::capture_series::*;
 use self::click::*;
 use self::click_gestures::*;
@@ -194,6 +196,7 @@ pub fn build_registry_with_provider(
                     .retire_session_screenshots(session_id);
                 cursor_registry.remove(session_id);
                 crate::overlay::remove_cursor(session_id.to_owned());
+                crate::annotation_overlay::forget(session_id);
                 crate::input::forget_master_pointer(session_id);
                 crate::wayland::hyprland_input::cleanup_session(session_id);
                 Ok(())
@@ -220,6 +223,7 @@ pub fn build_registry_with_provider(
                 .filter(|cursor| cursor.config.cursor_id.starts_with(&prefix))
             {
                 cursor_registry.remove(&cursor.config.cursor_id);
+                crate::annotation_overlay::forget(&cursor.config.cursor_id);
                 crate::overlay::remove_cursor(cursor.config.cursor_id);
             }
         });
@@ -406,6 +410,12 @@ pub fn build_registry_with_provider(
     r.register(Box::new(ZoomTool {
         state: state.clone(),
     }));
+    // Offered only where it can draw: every call is refused elsewhere.
+    if crate::annotation_overlay::unavailable_reason().is_none() {
+        r.register(Box::new(AnnotateScreenTool {
+            state: state.clone(),
+        }));
+    }
     r.register(Box::new(CaptureSeriesTool {
         state: state.clone(),
     }));

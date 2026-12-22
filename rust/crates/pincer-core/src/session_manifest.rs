@@ -1054,6 +1054,7 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
                 "verify_state",
                 "get_desktop_state",
                 "capture_series",
+                "annotate_screen",
             ];
             if let Some(tool) = ORIGIN_BYPASS_TOOLS
                 .iter()

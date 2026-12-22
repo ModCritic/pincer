@@ -1292,7 +1292,7 @@ fn prepare_x11_overlay_geometry(
     Ok(())
 }
 
-fn clear_x11_overlay_input_shape(
+pub(crate) fn clear_x11_overlay_input_shape(
     conn: &impl x11rb::connection::Connection,
     win: u32,
 ) -> anyhow::Result<()> {
@@ -1889,7 +1889,7 @@ struct X11ZOrderEnforcer<'a, C: x11rb::connection::Connection> {
 /// window that actually occupies a stacking slot, so it is the correct
 /// sibling. Returns `None` for a dead window or a chain that never reaches
 /// the root (also proving liveness, replacing a separate attribute probe).
-fn resolve_x11_root_child(
+pub(crate) fn resolve_x11_root_child(
     conn: &impl x11rb::connection::Connection,
     root: u32,
     xid: u32,
@@ -1944,7 +1944,7 @@ impl<'a, C: x11rb::connection::Connection> ZOrderEnforcer for X11ZOrderEnforcer<
     }
 }
 
-fn find_argb_visual(
+pub(crate) fn find_argb_visual(
     _conn: &impl x11rb::connection::Connection,
     screen: &x11rb::protocol::xproto::Screen,
 ) -> Option<(u32, u8, u32)> {
@@ -1963,7 +1963,10 @@ fn find_argb_visual(
     None
 }
 
-fn x11_compositor_present(conn: &impl x11rb::connection::Connection, screen_num: usize) -> bool {
+pub(crate) fn x11_compositor_present(
+    conn: &impl x11rb::connection::Connection,
+    screen_num: usize,
+) -> bool {
     use x11rb::protocol::xproto::ConnectionExt as XprotoConnectionExt;
 
     let selection = format!("_NET_WM_CM_S{screen_num}");
@@ -1991,11 +1994,11 @@ const X11_BADGED_CURSOR_HORIZONTAL_MARGIN: f64 =
     cursor_overlay::session_badge_extents().horizontal as f64 + 2.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct X11TileBounds {
-    x: i16,
-    y: i16,
-    width: u16,
-    height: u16,
+pub(crate) struct X11TileBounds {
+    pub(crate) x: i16,
+    pub(crate) y: i16,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
 }
 
 struct X11PaintTile {
@@ -3209,7 +3212,7 @@ fn composited_bgra_and_visible_shape(
 /// It is cheaper than converting the whole tile: transparent pixels are
 /// skipped four at a time, and only the bounding box is converted and sent
 /// (a quarter to two thirds of the tile in the glides measured).
-fn visible_shape_and_pixels(
+pub(crate) fn visible_shape_and_pixels(
     pm: &tiny_skia::Pixmap,
     compositor_present: bool,
 ) -> (

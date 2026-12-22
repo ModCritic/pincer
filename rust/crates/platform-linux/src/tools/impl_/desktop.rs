@@ -198,6 +198,7 @@ pub(super) fn capture_desktop_action_frame() -> anyhow::Result<DesktopActionFram
     } else {
         None
     };
+    let _drawings = crate::annotation_overlay::hide_for_capture(true);
     let (native_image, overlay_capture) =
         cursor_overlay::capture_exclusion::capture_excluding_overlays(
             &crate::overlay_capture::OverlayExcluder,

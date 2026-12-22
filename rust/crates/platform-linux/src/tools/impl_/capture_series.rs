@@ -27,6 +27,7 @@ impl pincer_core::capture_series::FrameSource for DesktopFrameSource {
             // only the region from it instead of the whole screen.
             let frame_size = x11_screen_size()?;
             let origin = (i32::try_from(region.x)?, i32::try_from(region.y)?);
+            let _drawings = crate::annotation_overlay::hide_for_capture(true);
             let (image, _) = cursor_overlay::capture_exclusion::capture_excluding_overlays(
                 &crate::overlay_capture::OverlayExcluder,
                 |hidden| {

@@ -21,6 +21,7 @@
 use pincer_core::tool::ToolRegistry;
 
 pub mod a11y;
+mod annotation_overlay;
 mod at_point_policy;
 pub mod atspi;
 mod browser_consent_ui;

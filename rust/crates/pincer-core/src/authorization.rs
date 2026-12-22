@@ -236,6 +236,7 @@ const PRIVATE_OBSERVATION_OPERATIONS: &[&str] = &[
     "browser_dialog[action=inspect]",
     "zoom",
     "capture_series",
+    "annotate_screen",
     "start_recording",
 ];
 const PRIVATE_OBSERVATION_SCOPE_KEYS: &[&str] = &[
@@ -754,6 +755,7 @@ pub fn enforcement_adapters_for_call(
             | "get_browser_state"
             | "zoom"
             | "capture_series"
+            | "annotate_screen"
             | "start_recording"
     ) || (tool == "browser_dialog"
         && args.get("action").and_then(Value::as_str) == Some("inspect"))
@@ -908,6 +910,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         // state. Active adapters still decide their exact resource scope at
         // the canonical registry boundary before platform dispatch.
         "zoom"
+        | "annotate_screen"
         | "clipboard_read"
         | "list_apps"
         | "list_windows"
@@ -1019,6 +1022,7 @@ pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
         | "debug_window_info"
         | "get_browser_state"
         | "zoom"
+        | "annotate_screen"
         | "clipboard_read" => RiskAssessment {
             class: RiskClass::R2,
             enforcement: RiskEnforcement::Active,
@@ -1188,6 +1192,7 @@ fn enforce_hard_invariants(
             | "set_value"
             | "kill_app"
             | "bring_to_front"
+            | "annotate_screen"
             | "get_accessibility_tree"
             | "get_window_state"
             | "verify_state"

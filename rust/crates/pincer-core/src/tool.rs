@@ -738,7 +738,7 @@ fn deprecated_name_note(old: &str, new: &str) -> String {
 ///   `background` / `foreground` delivery ladder)
 /// - `screen.capture`, `screen.capture.window`,
 ///   `screen.capture.region`, `screen.capture.series`, `screen.dimensions`,
-///   `screen.cursor.position`
+///   `screen.cursor.position`, `screen.annotate`
 /// - `accessibility.tree`, `accessibility.tree.structured`,
 ///   `accessibility.tree.bounded`, `accessibility.window_state`,
 ///   `accessibility.element_tokens` (Surface 6 — tool accepts the
@@ -837,6 +837,12 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
             "screen.capture.window",
             "screen.capture.region",
             "screen.capture.series",
+        ],
+        // Draws over a window for the user; the result carries a crop of it.
+        "annotate_screen" => &[
+            "screen.annotate",
+            "screen.capture",
+            "screen.capture.window",
         ],
         // ── accessibility / window state ─────────────────────────────
         "get_accessibility_tree" => &["accessibility.tree", "accessibility.tree.structured"],
@@ -7198,6 +7204,7 @@ mod capability_tests {
         // screen
         "zoom",
         "capture_series",
+        "annotate_screen",
         "get_screen_size",
         "get_desktop_state",
         "get_cursor_position",
@@ -7275,6 +7282,7 @@ mod capability_tests {
         "screen.capture.window",
         "screen.capture.region",
         "screen.capture.series",
+        "screen.annotate",
         "screen.capture.registry.read",
         "screen.dimensions",
         "screen.cursor.position",
