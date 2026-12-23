@@ -168,7 +168,7 @@ fn should_start_x11_overlay(
 /// Whether the X11 window manager on `DISPLAY` is KWin. KWin names its EWMH
 /// check window "KWin" on its own XWayland, so under Wayland this says KWin is
 /// the compositor.
-fn xwayland_wm_is_kwin() -> bool {
+pub(crate) fn xwayland_wm_is_kwin() -> bool {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as XprotoConnectionExt, Window};
 

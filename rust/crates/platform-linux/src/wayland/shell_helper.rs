@@ -20,6 +20,8 @@
 //!   shows; the preview variant downscales on the GPU first.
 //! - `ShowMinimalChip(keys,mac,foreground)` (API 11): the minimal badge's
 //!   brief chip, a key combo as keycaps or the "foreground" pill.
+//! - `ShowAnnotation(...)` / `ClearAnnotation(...)` / `HasAnnotation(...)` (API
+//!   12): a session's drawing on one window ([`annotation`]).
 //!
 //! Everything here is **best-effort**: if the extension isn't installed/enabled
 //! the calls return `None` / no-op and callers keep the prior behaviour (no
@@ -27,6 +29,7 @@
 //! dedicated runtime; preview frames do not spawn subprocesses or poll for exit.
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+pub(crate) mod annotation;
 mod transport;
 use std::time::Duration;
 
@@ -49,9 +52,11 @@ pub const WINDOW_PREVIEW_API_VERSION: u32 = 10;
 pub const MINIMAL_CHIP_API_VERSION: u32 = 11;
 
 #[derive(Debug, Clone)]
-struct ShellWindow {
-    info: WindowInfo,
-    focused: bool,
+pub(crate) struct ShellWindow {
+    pub(crate) info: WindowInfo,
+    pub(crate) focused: bool,
+    /// Its monitor's pixels per logical pixel; 1 from a helper before API 12.
+    pub(crate) scale: f64,
 }
 
 pub fn available() -> bool {
@@ -363,6 +368,45 @@ fn parse_window_origin(raw: &str, pid: u32) -> Option<(i32, i32)> {
     None
 }
 
+/// The boxes of a native Wayland window, `[x, y, width, height]` in logical
+/// screen pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NativeWindow {
+    pub(crate) id: u64,
+    /// What the user sees as the window.
+    pub(crate) frame: [i32; 4],
+    /// Everything the app draws: the frame and the shadow around it.
+    pub(crate) buffer: [i32; 4],
+}
+
+/// The boxes of window `id` of `pid`, or of the process's first window when
+/// `id` is 0. `None` for an Xwayland client, and with a helper older than API
+/// 12, which does not say which windows those are.
+pub(crate) fn native_window(pid: u32, id: u64) -> Option<NativeWindow> {
+    parse_native_window(&gdbus_call("GetRects", &[])?, pid, id)
+}
+
+fn parse_native_window(raw: &str, pid: u32, id: u64) -> Option<NativeWindow> {
+    let windows: Vec<serde_json::Value> = serde_json::from_str(raw).ok()?;
+    let window = windows
+        .iter()
+        .find(|window| window["pid"] == pid && (id == 0 || window["id"].as_u64() == Some(id)))?;
+    if window["x11"].as_bool() != Some(false) {
+        return None;
+    }
+    let number = |key: &str| i32::try_from(window[key].as_i64()?).ok();
+    Some(NativeWindow {
+        id: window["id"].as_u64()?,
+        frame: [number("x")?, number("y")?, number("w")?, number("h")?],
+        buffer: [
+            number("buffer_x")?,
+            number("buffer_y")?,
+            number("buffer_w")?,
+            number("buffer_h")?,
+        ],
+    })
+}
+
 /// Enumerate GNOME Shell toplevels when the compositor helper is available.
 ///
 /// AT-SPI remains the source of accessibility elements, but it is a poor
@@ -435,7 +479,7 @@ pub fn with_focused_window<T>(
     }
 }
 
-fn trusted_shell_windows(filter_pid: Option<u32>) -> Option<Vec<ShellWindow>> {
+pub(crate) fn trusted_shell_windows(filter_pid: Option<u32>) -> Option<Vec<ShellWindow>> {
     let raw = trusted_gdbus_call("GetRects", &[])?;
     parse_shell_windows(&raw, filter_pid)
 }
@@ -563,6 +607,11 @@ fn parse_shell_windows(raw: &str, filter_pid: Option<u32>) -> Option<Vec<ShellWi
                         .get("focused")
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false),
+                    scale: window
+                        .get("scale")
+                        .and_then(serde_json::Value::as_f64)
+                        .filter(|scale| *scale > 0.0)
+                        .unwrap_or(1.0),
                 })
             })
             .collect(),
@@ -759,9 +808,33 @@ mod tests {
     }
 
     #[test]
-    fn bundled_helper_serves_api_11_on_gnome_51() {
+    fn only_a_native_window_of_a_new_helper_has_boxes() {
+        let raw = |more: &str| {
+            format!(
+                r#"[{{"id":3,"pid":41,"x":0,"y":0,"w":9,"h":9,"x11":true,
+                      "buffer_x":0,"buffer_y":0,"buffer_w":9,"buffer_h":9}},
+                    {{"id":4,"pid":42,"x":200,"y":150,"w":640,"h":497,
+                      "buffer_x":174,"buffer_y":127{more}}}]"#
+            )
+        };
+        let new = raw(r#","buffer_w":692,"buffer_h":549,"x11":false"#);
+        let native = Some(NativeWindow {
+            id: 4,
+            frame: [200, 150, 640, 497],
+            buffer: [174, 127, 692, 549],
+        });
+        assert_eq!(parse_native_window(&new, 42, 4), native);
+        assert_eq!(parse_native_window(&new, 42, 0), native);
+        assert_eq!(parse_native_window(&new, 42, 3), None, "another app's");
+        assert_eq!(parse_native_window(&new, 41, 3), None, "Xwayland");
+        assert_eq!(parse_native_window(&raw(""), 42, 4), None, "API 11");
+    }
+
+    #[test]
+    fn bundled_helper_serves_api_12_on_gnome_51() {
         assert!(EXTENSION_SOURCE.contains(&format!(
-            "GetVersion() {{\n    return {MINIMAL_CHIP_API_VERSION};"
+            "GetVersion() {{\n    return {};",
+            annotation::ANNOTATION_API_VERSION
         )));
         assert!(EXTENSION_SOURCE.contains(
             "<method name=\"ShowMinimalChip\"><arg type=\"as\" direction=\"in\" name=\"keys\"/>\
@@ -772,7 +845,11 @@ mod tests {
         assert!(EXTENSION_SOURCE.contains("function drawKeycapTray"));
         let metadata: serde_json::Value =
             serde_json::from_str(EXTENSION_METADATA).expect("valid bundled helper metadata");
-        assert_eq!(metadata["version"], MINIMAL_CHIP_API_VERSION);
+        for method in ["ShowAnnotation", "ClearAnnotation", "HasAnnotation"] {
+            assert!(EXTENSION_SOURCE.contains(&format!("<method name=\"{method}\">")));
+            assert!(EXTENSION_SOURCE.contains(&format!("  {method}Async([")));
+        }
+        assert_eq!(metadata["version"], annotation::ANNOTATION_API_VERSION);
         assert!(metadata["shell-version"]
             .as_array()
             .expect("shell-version list")

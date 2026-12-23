@@ -43,10 +43,14 @@ Changes from upstream:
   crop for `get_desktop_state`.
 - Linux gains a `move_along_path` tool, which glides the real pointer along
   lines, curves, or a formula; see [Pointer paths](#pointer-paths).
-- On X11, Linux gains an `annotate_screen` tool, which draws on the user's
-  screen: circles, arrows, freehand strokes and labels over one window, in a
-  color and brush size the model picks, until the user moves on to another
-  window or the model draws again.
+- Linux gains an `annotate_screen` tool, which draws on the user's screen:
+  circles, arrows, freehand strokes and labels over one window, in a color and
+  brush size the model picks, until the user moves on to another window or the
+  model draws again. It works on X11 and, on Wayland, on KDE Plasma 6, GNOME and
+  Sway.
+- On scaled Sway and GNOME screens, window screenshots are in the logical pixels
+  that window positions and sizes use, as they already were on Hyprland. On Sway
+  pointer actions use them too, on every monitor.
 - On KDE Plasma's Wayland session, the agent cursor overlay draws through
   XWayland. Upstream keeps it off on every Wayland compositor.
 - PostHog telemetry is removed at compile time.

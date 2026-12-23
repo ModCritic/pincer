@@ -4,6 +4,8 @@ import Shell from 'gi://Shell';
 import St from 'gi://St';
 import Clutter from 'gi://Clutter';
 import Cogl from 'gi://Cogl';
+import GdkPixbuf from 'gi://GdkPixbuf';
+import Meta from 'gi://Meta';
 import Pango from 'gi://Pango';
 import PangoCairo from 'gi://PangoCairo';
 import Cairo from 'cairo';
@@ -27,7 +29,41 @@ const IFACE = `<node><interface name="org.pincer.WinRects">
 <method name="SetSessionLabel"><arg type="s" direction="in" name="label"/></method>
 <method name="ShowMinimalChip"><arg type="as" direction="in" name="keys"/><arg type="b" direction="in" name="mac"/><arg type="b" direction="in" name="foreground"/></method>
 <method name="HideCursor"></method>
+<method name="ShowAnnotation"><arg type="s" direction="in" name="session"/><arg type="u" direction="in" name="id"/><arg type="u" direction="in" name="pid"/><arg type="ay" direction="in" name="png"/><arg type="d" direction="in" name="x"/><arg type="d" direction="in" name="y"/><arg type="d" direction="in" name="width"/><arg type="d" direction="in" name="height"/></method>
+<method name="ClearAnnotation"><arg type="s" direction="in" name="session"/><arg type="b" direction="out" name="removed"/></method>
+<method name="HasAnnotation"><arg type="s" direction="in" name="session"/><arg type="b" direction="out" name="shown"/></method>
 </interface></node>`;
+
+// How long a third window must keep the focus before a drawing ends, as
+// FOCUS_SETTLE in Pincer's own drawing windows.
+const ANNOTATION_FOCUS_SETTLE_MS = 300;
+
+/** The PNG picture `png`, at most `limit` pixels wide and high, as actor content. */
+function imageContent(png, limit) {
+  // Checked before anything decodes it, since that runs in the Shell.
+  const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (png.length < 24 || signature.some((byte, at) => png[at] !== byte))
+    throw new Error('The drawing is not a PNG');
+  const header = new DataView(png.buffer, png.byteOffset, png.byteLength);
+  if (header.getUint32(16) > limit[0] || header.getUint32(20) > limit[1])
+    throw new Error('The drawing is larger than its window');
+  const stream = Gio.MemoryInputStream.new_from_bytes(new GLib.Bytes(png));
+  const image = GdkPixbuf.Pixbuf.new_from_stream(stream, null);
+  const [width, height] = [image.get_width(), image.get_height()];
+  const content = St.ImageContent.new_with_preferred_size(width, height);
+  const pixels = [
+    image.read_pixel_bytes(),
+    image.get_has_alpha() ? Cogl.PixelFormat.RGBA_8888 : Cogl.PixelFormat.RGB_888,
+    width,
+    height,
+    image.get_rowstride(),
+  ];
+  // Shell 48 put the Cogl context before the pixels.
+  if (content.set_bytes.length > pixels.length)
+    content.set_bytes(global.stage.get_context().get_backend().get_cogl_context(), ...pixels);
+  else content.set_bytes(...pixels);
+  return content;
+}
 
 // GNOME cannot host the Rust renderer, so this Shell actor draws the agent
 // cursor itself: the pincer.default theme that the Rust overlay draws on X11
@@ -1335,6 +1371,10 @@ function drawBadgeChip(cr, glyph, filled, wellColor) {
 export default class WinRectsExtension extends Extension {
   enable() {
     this._captureClones = new Map();
+    // Drawings on windows, by caller and session: see ShowAnnotation.
+    this._annotations = new Map();
+    this._annotationCallers = new Map();
+    this._annotationFocusId = 0;
     this._impl = Gio.DBusExportedObject.wrapJSObject(IFACE, this);
     this._impl.export(Gio.DBus.session, '/org/pincer/WinRects');
     this._nameId = Gio.bus_own_name(
@@ -1568,6 +1608,7 @@ export default class WinRectsExtension extends Extension {
       entry.clone.destroy();
     }
     this._captureClones.clear();
+    for (const key of [...this._annotations.keys()]) this._endAnnotation(key);
     this._stopGlide();
     this._glideTimeline = null;
     // Each destroy handler forgets its own references.
@@ -1813,7 +1854,7 @@ export default class WinRectsExtension extends Extension {
     }
   }
   GetVersion() {
-    return 11;
+    return 12;
   }
   GetRects() {
     const actors = global.get_window_actors();
@@ -1845,6 +1886,12 @@ export default class WinRectsExtension extends Extension {
         h: r.height,
         buffer_x: buffer.x,
         buffer_y: buffer.y,
+        // API 12: the buffer's size, and whether this is an Xwayland client.
+        buffer_w: buffer.width,
+        buffer_h: buffer.height,
+        x11: w.get_client_type() === Meta.WindowClientType.X11,
+        // API 12: its monitor's pixels per logical pixel.
+        scale: w.get_monitor() < 0 ? 1 : global.display.get_monitor_scale(w.get_monitor()),
         focused: focusedWindow === w,
         minimized,
         visible: Boolean(actor?.visible) && !minimized,
@@ -1893,7 +1940,7 @@ export default class WinRectsExtension extends Extension {
       const frame = window.get_frame_rect();
       const buffer = window.get_buffer_rect();
       const scale = actor.get_resource_scale();
-      const content = actor.paint_to_content(null);
+      const content = this._withoutAnnotations(() => actor.paint_to_content(null));
       const texture = content?.get_texture();
       if (!texture || !Number.isFinite(scale) || scale <= 0)
         throw new Error('Window content is unavailable');
@@ -1954,12 +2001,154 @@ export default class WinRectsExtension extends Extension {
       // expose a 0x0 sprite, and that copy can crash Shell. The stream
       // API has an explicit include_cursor flag, so keep cursor capture
       // disabled; pincer draws its own agent cursor.
-      await shooter.screenshot(false, stream);
+      // The shell reads the stage before this call returns, so the drawings
+      // are back before the next frame.
+      await this._withoutAnnotations(() => shooter.screenshot(false, stream));
       stream.close(null);
       const encoded = GLib.base64_encode(stream.steal_as_bytes().get_data());
       invocation.return_value(new GLib.Variant('(s)', [encoded]));
     } catch (error) {
       invocation.return_dbus_error('org.pincer.WinRects.CaptureFailed', String(error));
+    }
+  }
+  /**
+   * API 12. Show `png` over window `id`, `x`, `y`, `width` and `height` in
+   * logical pixels of its frame, in place of the caller's earlier drawing for
+   * `session`. The drawing is a child of the window's own actor, so it moves,
+   * stacks, minimizes and changes workspace with the window. It ends when the
+   * focus stays on a window other than this one and the one focused now, when
+   * the window closes or changes size, and when the caller leaves the bus.
+   */
+  ShowAnnotationAsync([session, id, pid, png, x, y, width, height], invocation) {
+    try {
+      this._showAnnotation(invocation.get_sender(), session, id, pid, png, [x, y, width, height]);
+      invocation.return_value(null);
+    } catch (error) {
+      invocation.return_dbus_error('org.pincer.WinRects.AnnotationFailed', String(error));
+    }
+  }
+  /** API 12. Remove the caller's drawing for `session`; whether there was one. */
+  ClearAnnotationAsync([session], invocation) {
+    const key = JSON.stringify([invocation.get_sender(), session]);
+    const removed = this._annotations.has(key);
+    this._endAnnotation(key);
+    invocation.return_value(new GLib.Variant('(b)', [removed]));
+  }
+  /** API 12. Whether the caller's drawing for `session` still exists. */
+  HasAnnotationAsync([session], invocation) {
+    const key = JSON.stringify([invocation.get_sender(), session]);
+    invocation.return_value(new GLib.Variant('(b)', [this._annotations.has(key)]));
+  }
+  _showAnnotation(caller, session, id, pid, png, [x, y, width, height]) {
+    if (Main.sessionMode.isLocked || Main.sessionMode.isGreeter)
+      throw new Error('Desktop is unavailable');
+    const actor = global
+      .get_window_actors()
+      .find((candidate) => candidate.meta_window?.get_stable_sequence() === id);
+    const window = actor?.meta_window;
+    if (!window || window.get_pid() !== pid) throw new Error('Target window is unavailable');
+    const frame = window.get_frame_rect();
+    // The actor holds the whole buffer, a client-side shadow included.
+    const buffer = window.get_buffer_rect();
+    if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0)
+      throw new Error('The drawing has no place');
+    const monitor = window.get_monitor();
+    const scale = monitor < 0 ? 1 : global.display.get_monitor_scale(monitor);
+    const limit = [frame.width, frame.height].map((size) => Math.ceil(size * scale) + 1);
+    const art = new Clutter.Actor({
+      content: imageContent(png, limit),
+      x: frame.x - buffer.x + x,
+      y: frame.y - buffer.y + y,
+      width,
+      height,
+      reactive: false,
+    });
+    const key = JSON.stringify([caller, session]);
+    const drawing = {
+      art,
+      caller,
+      window,
+      focusedAtDraw: global.display.focus_window,
+      leftId: 0,
+      windowSignals: [],
+    };
+    drawing.windowSignals.push(
+      window.connect('size-changed', () => {
+        const now = window.get_frame_rect();
+        if (now.width !== frame.width || now.height !== frame.height)
+          this._endAnnotation(key, drawing);
+      }),
+      window.connect('unmanaging', () => this._endAnnotation(key, drawing))
+    );
+    // The new drawing is up before the earlier one goes, in one frame.
+    actor.add_child(art);
+    this._endAnnotation(key);
+    this._annotations.set(key, drawing);
+    if (!this._annotationCallers.has(caller)) {
+      this._annotationCallers.set(
+        caller,
+        Gio.bus_watch_name(Gio.BusType.SESSION, caller, Gio.BusNameWatcherFlags.NONE, null, () => {
+          for (const [other, { caller: owner }] of [...this._annotations])
+            if (owner === caller) this._endAnnotation(other);
+        })
+      );
+    }
+    if (!this._annotationFocusId) {
+      this._annotationFocusId = global.display.connect('notify::focus-window', () =>
+        this._annotationFocusChanged()
+      );
+    }
+  }
+  _annotationFocusChanged() {
+    const focused = global.display.focus_window;
+    for (const [key, drawing] of this._annotations) {
+      const left = focused && focused !== drawing.window && focused !== drawing.focusedAtDraw;
+      if (left && !drawing.leftId) {
+        drawing.leftId = GLib.timeout_add(
+          GLib.PRIORITY_DEFAULT,
+          ANNOTATION_FOCUS_SETTLE_MS,
+          () => {
+            drawing.leftId = 0;
+            this._endAnnotation(key, drawing);
+            return GLib.SOURCE_REMOVE;
+          }
+        );
+      } else if (!left && drawing.leftId) {
+        GLib.source_remove(drawing.leftId);
+        drawing.leftId = 0;
+      }
+    }
+  }
+  /** Remove the drawing at `key`; only if it is still `expected`, when given. */
+  _endAnnotation(key, expected) {
+    const drawing = this._annotations.get(key);
+    if (!drawing || (expected && drawing !== expected)) return;
+    this._annotations.delete(key);
+    if (drawing.leftId) GLib.source_remove(drawing.leftId);
+    for (const id of drawing.windowSignals) drawing.window.disconnect(id);
+    drawing.art.destroy();
+    const callers = new Set([...this._annotations.values()].map(({ caller }) => caller));
+    for (const [caller, watchId] of [...this._annotationCallers]) {
+      if (callers.has(caller)) continue;
+      Gio.bus_unwatch_name(watchId);
+      this._annotationCallers.delete(caller);
+    }
+    if (this._annotations.size === 0 && this._annotationFocusId) {
+      global.display.disconnect(this._annotationFocusId);
+      this._annotationFocusId = 0;
+    }
+  }
+  /**
+   * What `capture` returns with the drawings hidden while it runs: an agent
+   * must not take its own ink for the app's content.
+   */
+  _withoutAnnotations(capture) {
+    const drawings = [...this._annotations.values()];
+    for (const { art } of drawings) art.hide();
+    try {
+      return capture();
+    } finally {
+      for (const { art } of drawings) art.show();
     }
   }
   ActivateAsync([id], invocation) {

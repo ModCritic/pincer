@@ -15,6 +15,7 @@ pub mod hyprland;
 pub mod hyprland_capture;
 mod hyprland_compatibility;
 pub mod hyprland_input;
+pub(crate) mod kwin_feed;
 pub mod kwin_helper;
 pub mod overlay;
 pub mod persistent_vptr;
@@ -421,6 +422,8 @@ struct State {
     // button press at the output centre (over the just-activated window).
     vptr_manager: Option<ZwlrVirtualPointerManagerV1>,
     output: Option<WlOutput>,
+    // Every output with the name it gave, such as `DP-1`.
+    named_outputs: Vec<(WlOutput, String)>,
     // Logical (post-transform) output size: virtual-pointer absolute motion
     // maps onto the output's logical box, so rotated outputs swap axes.
     output_w: u32,
@@ -501,7 +504,7 @@ impl Dispatch<WlSeat, ()> for State {
 impl Dispatch<WlOutput, ()> for State {
     fn event(
         state: &mut Self,
-        _: &WlOutput,
+        output: &WlOutput,
         event: wl_output::Event,
         _: &(),
         _: &Connection,
@@ -519,6 +522,10 @@ impl Dispatch<WlOutput, ()> for State {
                 ..
             } => {
                 state.output_transform = transform as u32;
+            }
+            wl_output::Event::Name { name } => {
+                state.named_outputs.push((output.clone(), name));
+                return;
             }
             _ => return,
         }
@@ -793,10 +800,18 @@ fn capture_via_grim() -> anyhow::Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-/// Native screencopy path: bind manager + shm, allocate an anon mmap buffer,
-/// request a copy, wait for Ready, swap channels, encode PNG. Returns an error
-/// if any global is missing or the compositor flags the capture as failed.
+/// The first output's pixels as a PNG, through [`capture_output_pixels`].
 fn capture_via_screencopy() -> anyhow::Result<Vec<u8>> {
+    let image = capture_output_pixels(None)?;
+    pincer_core::image_utils::encode_rgba_to_png(image.as_raw(), image.width(), image.height())
+}
+
+/// Native screencopy path: bind manager + shm, allocate an anon mmap buffer,
+/// request a copy, wait for Ready, swap channels. Copies the output called
+/// `name`, or the first one advertised, in its panel's own orientation. Returns
+/// an error if any global is missing or the compositor flags the capture as
+/// failed.
+fn capture_output_pixels(name: Option<&str>) -> anyhow::Result<image::RgbaImage> {
     let conn = Connection::connect_to_env()?;
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
@@ -814,10 +829,15 @@ fn capture_via_screencopy() -> anyhow::Result<Vec<u8>> {
         .shm
         .clone()
         .ok_or_else(|| anyhow::anyhow!("compositor does not expose wl_shm"))?;
-    let output = state
-        .output
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("compositor exposed no wl_output to capture"))?;
+    let output = match name {
+        None => state.output.clone(),
+        Some(name) => state
+            .named_outputs
+            .iter()
+            .find(|(_, named)| named == name)
+            .map(|(output, _)| output.clone()),
+    }
+    .ok_or_else(|| anyhow::anyhow!("compositor exposed no wl_output to capture"))?;
 
     let frame = manager.capture_output(0, &output, &qh, ());
     // Drain Buffer / Flags events; spin until Ready or Failed (or timeout).
@@ -878,7 +898,7 @@ fn capture_via_screencopy() -> anyhow::Result<Vec<u8>> {
         }
     }
 
-    let result = (|| -> anyhow::Result<Vec<u8>> {
+    let result = (|| -> anyhow::Result<image::RgbaImage> {
         let w = state.capture.width;
         let h = state.capture.height;
         let stride = state.capture.stride as usize;
@@ -908,7 +928,8 @@ fn capture_via_screencopy() -> anyhow::Result<Vec<u8>> {
                 rgba.extend_from_slice(&[r, g, b, a]);
             }
         }
-        pincer_core::image_utils::encode_rgba_to_png(&rgba, w, h)
+        image::RgbaImage::from_raw(w, h, rgba)
+            .ok_or_else(|| anyhow::anyhow!("screencopy frame has the wrong size"))
     })();
 
     // Always tear down regardless of result.
@@ -961,6 +982,23 @@ pub(crate) fn anon_shm(size: usize) -> anyhow::Result<(i32, *mut libc::c_void)> 
         return Err(anyhow::anyhow!("mmap failed: {err}"));
     }
     Ok((fd, p))
+}
+
+/// `bytes` in shared memory of their own, for a buffer that is never redrawn.
+pub(crate) fn shared_memory(bytes: &[u8]) -> anyhow::Result<std::fs::File> {
+    use std::io::Write as _;
+    use std::os::fd::FromRawFd as _;
+    let name = c"pincer-picture";
+    // SAFETY: `name` is a C string, and the descriptor is new and owned here.
+    let mut memory = unsafe {
+        let fd = libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        std::fs::File::from_raw_fd(fd)
+    };
+    memory.write_all(bytes)?;
+    Ok(memory)
 }
 
 /// Unmap and close the screencopy backing buffer; safe to call with the
@@ -1062,16 +1100,6 @@ fn attested_wayland_crop(
 /// AT-SPI bounds are intentionally insufficient: an off-workspace XWayland
 /// window retains both while the output contains another application's pixels.
 fn wayland_window_crop(xid: u64) -> anyhow::Result<WaylandWindowCrop> {
-    if let Some(window) = sway_ipc::window_for_id(xid) {
-        return attested_wayland_crop(
-            xid,
-            window.x,
-            window.y,
-            window.width,
-            window.height,
-            window.visible,
-        );
-    }
     // GNOME helpers before API 9 have no per-window capture, so the stage is
     // cropped to the window's frame. GetRects proves geometry, not occlusion:
     // a covering window shows in the crop. API 9+ helpers never reach this
@@ -1169,7 +1197,14 @@ fn screenshot_dispatch_for_pid(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec
         // refused capture (minimized window, locked screen) must not fall
         // back to a stage crop that could show another app.
         match shell_helper::screenshot_window(xid, pid) {
-            shell_helper::WindowCapture::Png(png) => return Ok(png),
+            shell_helper::WindowCapture::Png(png) => {
+                let window = shell_helper::list_windows(pid)
+                    .and_then(|windows| windows.into_iter().find(|window| window.xid == xid));
+                let window = window.ok_or_else(|| {
+                    anyhow::anyhow!("the GNOME helper did not report the size of window {xid}")
+                })?;
+                return logical_size_png(png, (window.width, window.height));
+            }
             shell_helper::WindowCapture::Unavailable => {
                 return Err(surface_identity_unproven(
                     xid,
@@ -1179,6 +1214,9 @@ fn screenshot_dispatch_for_pid(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec
             }
             shell_helper::WindowCapture::Unsupported => {}
         }
+        if let Some(window) = sway_ipc::window_for_id(xid) {
+            return capture_sway_window(&window);
+        }
     }
     screenshot_window_bytes_with_dispatch(
         is_wayland(),
@@ -1187,6 +1225,136 @@ fn screenshot_dispatch_for_pid(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec
         screenshot_display_dispatch,
         crate::capture::screenshot_window_bytes,
     )
+}
+
+/// Window `window` of a Sway session, cut out of the outputs it is on, one
+/// picture pixel to a logical one. Black where it is on none, so a pixel of
+/// the picture is the same place in the window wherever that is.
+fn capture_sway_window(window: &sway_ipc::Window) -> anyhow::Result<Vec<u8>> {
+    let place = attested_wayland_crop(
+        window.id,
+        window.x,
+        window.y,
+        window.width,
+        window.height,
+        window.visible,
+    )?;
+    let outputs =
+        sway_ipc::list_outputs().ok_or_else(|| anyhow::anyhow!("Sway did not list its outputs"))?;
+    let mut picture =
+        image::RgbaImage::from_pixel(place.width, place.height, image::Rgba([0, 0, 0, 255]));
+    let place = [place.x, place.y, place.width as i32, place.height as i32];
+    let mut seen = false;
+    for output in &outputs {
+        let Some([x, y, w, h]) = overlap(place, output.place()) else {
+            continue;
+        };
+        seen = true;
+        let shot = capture_sway_output(output)?;
+        let [left, top, ..] = output.place();
+        let pixels = |logical: i32| (f64::from(logical) * output.scale).round() as u32;
+        let part = image::imageops::crop_imm(
+            &shot,
+            pixels(x - left),
+            pixels(y - top),
+            pixels(w).max(1),
+            pixels(h).max(1),
+        )
+        .to_image();
+        let part = logical_size(part, (w as u32, h as u32));
+        let at = (i64::from(x - place[0]), i64::from(y - place[1]));
+        image::imageops::replace(&mut picture, &part, at.0, at.1);
+    }
+    if !seen {
+        return Err(surface_identity_unproven(
+            window.id,
+            "the window is outside every output",
+        ));
+    }
+    pincer_core::image_utils::encode_rgba_to_png(
+        picture.as_raw(),
+        picture.width(),
+        picture.height(),
+    )
+}
+
+/// What `output` shows, the way up the user sees it, in its own pixels.
+fn capture_sway_output(output: &sway_ipc::Output) -> anyhow::Result<image::RgbaImage> {
+    upright(
+        capture_output_pixels(Some(&output.name))?,
+        output.transform.as_deref(),
+    )
+}
+
+/// The Sway output a desktop capture shows, which is the first one it
+/// advertises. `None` outside a Sway session.
+fn sway_desktop_output() -> Option<sway_ipc::Output> {
+    let mut outputs = sway_ipc::list_outputs()?;
+    if outputs.len() > 1 {
+        let conn = Connection::connect_to_env().ok()?;
+        let mut queue = conn.new_event_queue::<State>();
+        conn.display().get_registry(&queue.handle(), ());
+        let mut state = State::default();
+        queue.roundtrip(&mut state).ok()?;
+        queue.roundtrip(&mut state).ok()?; // outputs report their names
+        let (_, first) = state.named_outputs.first()?;
+        outputs.retain(|output| output.name == *first);
+    }
+    outputs.pop()
+}
+
+/// `image` at `size`, the logical size of what it shows. A scaled output has
+/// more pixels than that, and callers take a picture pixel for a logical one
+/// when they turn it into a place on the desktop.
+fn logical_size(image: image::RgbaImage, size: (u32, u32)) -> image::RgbaImage {
+    if image.dimensions() == size {
+        return image;
+    }
+    image::imageops::resize(
+        &image,
+        size.0,
+        size.1,
+        image::imageops::FilterType::Triangle,
+    )
+}
+
+/// [`logical_size`] of a PNG, which is returned as it is when it has the size.
+fn logical_size_png(png: Vec<u8>, size: (u32, u32)) -> anyhow::Result<Vec<u8>> {
+    let header = image::ImageReader::with_format(
+        std::io::Cursor::new(png.as_slice()),
+        image::ImageFormat::Png,
+    );
+    if header.into_dimensions()? == size {
+        return Ok(png);
+    }
+    let image = logical_size(image::load_from_memory(&png)?.to_rgba8(), size);
+    pincer_core::image_utils::encode_rgba_to_png(image.as_raw(), image.width(), image.height())
+}
+
+/// The part two `[x, y, width, height]` boxes share.
+fn overlap(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
+    let (x, y) = (a[0].max(b[0]), a[1].max(b[1]));
+    let width = (a[0] + a[2]).min(b[0] + b[2]) - x;
+    let height = (a[1] + a[3]).min(b[1] + b[3]) - y;
+    (width > 0 && height > 0).then_some([x, y, width, height])
+}
+
+/// A capture in the panel's own orientation as the user sees it, for an output
+/// that Sway turns by `transform`. Its turns run against `image`'s, as measured
+/// for all eight on Sway 1.12.
+fn upright(shot: image::RgbaImage, transform: Option<&str>) -> anyhow::Result<image::RgbaImage> {
+    use image::imageops::{flip_horizontal, rotate180, rotate270, rotate90};
+    Ok(match transform.unwrap_or("normal") {
+        "normal" => shot,
+        "90" => rotate270(&shot),
+        "180" => rotate180(&shot),
+        "270" => rotate90(&shot),
+        "flipped" => flip_horizontal(&shot),
+        "flipped-90" => flip_horizontal(&rotate270(&shot)),
+        "flipped-180" => flip_horizontal(&rotate180(&shot)),
+        "flipped-270" => flip_horizontal(&rotate90(&shot)),
+        other => anyhow::bail!("output transform {other} is not supported"),
+    })
 }
 
 fn crop_png_to_rect(
@@ -1247,6 +1415,19 @@ pub fn screenshot_display_dispatch() -> anyhow::Result<Vec<u8>> {
             shell_helper::screenshot_display,
         ) {
             return result;
+        }
+        // Sway's outputs can be turned, which screencopy ignores.
+        if let Some(output) = sway_desktop_output() {
+            match capture_sway_output(&output) {
+                Ok(image) => {
+                    return pincer_core::image_utils::encode_rgba_to_png(
+                        image.as_raw(),
+                        image.width(),
+                        image.height(),
+                    )
+                }
+                Err(error) => tracing::debug!("capture of Sway output failed: {error:#}"),
+            }
         }
         // Tier 2: native wlroots screencopy (fast, zero consent).
         match screenshot_bytes() {
@@ -1471,11 +1652,14 @@ pub(crate) fn pointer_abs(
 
 /// How one desktop-scope action is addressed: desktop-frame points (from
 /// `get_desktop_state`) convert to layout coordinates, and the virtual pointer
-/// is sized, from a single compositor snapshot. Other compositors keep the
-/// frame at the layout origin and the pointer on the output's own mode.
+/// is sized, from a single compositor snapshot. On Sway the frame is one
+/// output, in logical pixels. Other compositors keep the frame at the layout
+/// origin and the pointer on the output's own mode.
 #[derive(Clone, Debug, Default)]
 pub struct DesktopInputSpace {
     snapshot: Option<hyprland::DesktopSnapshot>,
+    /// Where the output a desktop frame shows is in Sway's layout.
+    sway_origin: (i32, i32),
 }
 
 impl DesktopInputSpace {
@@ -1485,14 +1669,25 @@ impl DesktopInputSpace {
         } else {
             None
         };
-        Ok(Self { snapshot })
+        let sway_origin = match &snapshot {
+            None if is_wayland() => sway_desktop_output().map_or((0, 0), |output| {
+                let [x, y, ..] = output.place();
+                (x, y)
+            }),
+            _ => (0, 0),
+        };
+        Ok(Self {
+            snapshot,
+            sway_origin,
+        })
     }
 
     /// Layout coordinates of a desktop-frame point.
     pub fn to_layout(&self, x: i32, y: i32) -> (i32, i32) {
-        self.snapshot
-            .as_ref()
-            .map_or((x, y), |snapshot| snapshot.frame.to_layout(x, y))
+        self.snapshot.as_ref().map_or(
+            (x + self.sway_origin.0, y + self.sway_origin.1),
+            |snapshot| snapshot.frame.to_layout(x, y),
+        )
     }
 
     /// Layout coordinates of a desktop-frame point that input may target.
@@ -1501,7 +1696,7 @@ impl DesktopInputSpace {
     /// output edge. A single output keeps the existing edge clamping.
     pub fn input_layout(&self, x: i32, y: i32) -> anyhow::Result<(i32, i32)> {
         let Some(snapshot) = self.snapshot.as_ref() else {
-            return Ok((x, y));
+            return Ok(self.to_layout(x, y));
         };
         let (layout_x, layout_y) = snapshot.frame.to_layout(x, y);
         anyhow::ensure!(
@@ -1544,18 +1739,23 @@ fn approach_pixel(px: u32, extent: u32) -> u32 {
 
 /// Logical desktop frame published by a compositor adapter whose geometry is
 /// in logical pixels, or `None` when callers keep the protocol-native frame
-/// (for example the full-output screencopy buffer on Sway). Desktop capture
+/// (for example the full-output screencopy buffer on labwc). Desktop capture
 /// and the virtual pointer both read this, so a desktop screenshot pixel and a
 /// pointer coordinate always share one frame.
 pub(crate) fn compositor_logical_frame() -> Option<anyhow::Result<(u32, u32)>> {
-    hyprland::is_session()
-        .then(|| hyprland::screen_size().map(|(width, height, _scale)| (width, height)))
+    if hyprland::is_session() {
+        return Some(hyprland::screen_size().map(|(width, height, _scale)| (width, height)));
+    }
+    sway_desktop_output().map(|output| {
+        let [_, _, width, height] = output.place();
+        Ok((width as u32, height as u32))
+    })
 }
 
 /// Pointer space for `zwlr_virtual_pointer_v1::motion_absolute`, as
 /// `(origin_x, origin_y, extent_w, extent_h)`. The compositor maps
 /// `x / x_extent` onto its logical layout, so the extent must be in the
-/// caller's coordinate frame. Hyprland maps absolute motion across the
+/// caller's coordinate frame. Hyprland and Sway map absolute motion across the
 /// bounding box of every enabled output's logical rectangle, not just the
 /// first `wl_output`; a scaled output's `wl_output` mode is physical and
 /// would land every motion at `1 / scale` of its target. A single output
@@ -1566,7 +1766,15 @@ fn virtual_pointer_space(output_mode: (u32, u32)) -> anyhow::Result<(i32, i32, u
     let layout = if hyprland::is_session() {
         hyprland::pointer_space()?
     } else {
-        None
+        sway_ipc::list_outputs().and_then(|outputs| {
+            let (x, y) = (
+                outputs.iter().map(|output| output.place()[0]).min()?,
+                outputs.iter().map(|output| output.place()[1]).min()?,
+            );
+            let right = outputs.iter().map(|o| o.place()[0] + o.place()[2]).max()?;
+            let bottom = outputs.iter().map(|o| o.place()[1] + o.place()[3]).max()?;
+            Some((x, y, (right - x) as u32, (bottom - y) as u32))
+        })
     };
     Ok(select_virtual_pointer_space(output_mode, layout))
 }

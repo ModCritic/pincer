@@ -288,13 +288,13 @@ takes a `region` in the pixels of the last desktop image it returned
 of the screen; its `capture_id` maps the cropped pixels back for the next
 desktop action.
 
-**Showing the user something.** On X11, `annotate_screen` draws over one
-window for the user to look at: `circle` and `box` surround their target,
+**Showing the user something.** `annotate_screen` draws over one window for the
+user to look at: `circle` and `box` surround their target,
 `arrow` points at it, and `line`, `freehand` and `text` go where you put them.
 Any shape but `text` takes a `text` label too. Place shapes by
 `element_token` where you can; `x`, `y`, `width`, `height` and `points` are
 pixels of the window's latest `get_window_state` screenshot. `color` and
-`size` (brush width in screen pixels) apply to the whole call or to one shape.
+`size` (brush width in screenshot pixels) apply to the whole call or to one shape.
 Clicks go through the drawing, it moves with the window, and the parts other
 windows cover stay hidden. It ends when the user focuses a window that is
 neither the drawn-on one nor the one that had the focus when it was drawn,
@@ -303,8 +303,16 @@ the tool again (`add:true` keeps the earlier drawing, `shapes:[]` removes it).
 It does not follow content that scrolls, so draw again after scrolling. The
 result is a capture of the window with the drawing painted on it;
 your `get_window_state`, `zoom` and `get_desktop_state` leave the drawing out,
-but a desktop capture by another Pincer process shows it.
-Wayland sessions do not offer the tool.
+but a desktop capture by another Pincer process shows it, except on GNOME.
+It works on:
+
+- X11.
+- KDE Plasma 6 on Wayland without `PINCER_ENABLE_WAYLAND`, over X11 (XWayland)
+  windows. Native windows in front of the drawing cover it like any other.
+- Sway with `PINCER_ENABLE_WAYLAND=1`, over a window that is on a visible
+  workspace.
+- GNOME with `PINCER_ENABLE_WAYLAND=1` and the Shell helper, version 12 or newer.
+  Overview thumbnails and the user's own screen sharing show the drawing too.
 
 **Cross-application drops.** A background click or drag by the virtual pointer
 (`mpx_pointer`) whose point lies over another application's window (a drag
@@ -466,6 +474,11 @@ driver selects a backend from compositor capabilities:
 
 - Sway and other wlroots compositors use foreign-toplevel discovery,
   wlr-screencopy, virtual pointer, and virtual keyboard protocols.
+- On Sway, screenshots, element frames and pointer coordinates are all in
+  logical pixels, so a scaled output's pictures are smaller than its panel. A
+  window screenshot joins the parts on different outputs and is black where the
+  window is on none. `get_desktop_state` shows one output, the first that Sway
+  advertises.
 - A held button (`mouse_button_down`, `mouse_drag`, `mouse_button_up`) needs
   `delivery_mode:"foreground"`, the wlroots virtual pointer and Sway IPC, so
   on native Wayland it works on Sway only; a background press refuses with
@@ -479,9 +492,10 @@ driver selects a backend from compositor capabilities:
   defaults to discovery-only; the opt-in input v3 source candidate has the
   qualification and validation limits below. Do not inherit Sway coverage.
 - GNOME/Mutter uses the bundled WinRects Shell helper for target geometry and
-  activation. Foreground raw input goes through the portal and libei only in
-  a build with the `portal-input` feature; the default build lacks it, so
-  raw input there refuses or fails: pointer calls with "no input backend",
+  activation. Window screenshots are in logical pixels there as well; a
+  desktop screenshot keeps the panel's own. Foreground raw input goes through
+  the portal and libei only in a build with the `portal-input` feature; the
+  default build lacks it, so raw input there refuses or fails: pointer calls with "no input backend",
   and foreground keys and key-event `type_text` with a wtype error after the
   helper activates the window (it then gives the focus back). A window-targeted
   click, scroll or drag in the default build refuses before the helper

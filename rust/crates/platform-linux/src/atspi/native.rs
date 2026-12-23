@@ -7746,11 +7746,13 @@ fn element_bounds_by_walk(pid: u32, xid: u64, idx: usize) -> Result<(i32, i32, u
             } = collect_visited_bounded(conn, pid, xid, None, None)
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
-            // A client-side-decorated X11 window: measure where its toolkit
+            // A window that draws its own decorations: measure where its toolkit
             // puts Window (0, 0) from the frame accessible.
             let offset = match window_offset {
-                Some(window_offset) if window_offset.csd.is_some() => {
-                    let frame = frame_window_extents(&visited, scoped_frame).await;
+                Some(window_offset)
+                    if window_offset.csd.is_some() || window_offset.sway.is_some() =>
+                {
+                    let frame = window_box_extents(&visited, scoped_frame, &window_offset).await;
                     Some(window_offset.resolve(pid, frame))
                 }
                 other => other.map(|window_offset| window_offset.offset),
@@ -7909,16 +7911,22 @@ fn screen_answer_overrides_window(
     !native_origin_attested && screen_extents_trusted(raw, display)
 }
 
-/// True only when the Hyprland compositor identifies this exact client
-/// (nonzero address `xid` AND `pid`) as native Wayland, not XWayland. Missing,
+/// True only when the compositor (Hyprland, Sway, or GNOME Shell through its helper)
+/// identifies this exact client (nonzero window id `xid` AND `pid`) as native
+/// Wayland, not XWayland. Missing,
 /// mismatched, or unreported clients fail closed, so `Screen` extents keep
 /// winning, which is correct for XWayland GTK and LibreOffice. Performs
 /// blocking compositor IPC: async callers must use `bounded_blocking`.
 fn native_wayland_origin_attested(pid: u32, xid: u64) -> bool {
     xid != 0
         && crate::wayland::is_wayland()
-        && crate::wayland::hyprland::is_session()
-        && crate::wayland::hyprland::native_client_attested(xid, pid)
+        && if crate::wayland::hyprland::is_session() {
+            crate::wayland::hyprland::native_client_attested(xid, pid)
+        } else {
+            crate::wayland::shell_helper::native_window(pid, xid).is_some()
+                || crate::wayland::sway_ipc::window_for_id(xid)
+                    .is_some_and(|window| window.pid == pid && window.native)
+        }
 }
 
 /// Real on-screen origin (root-relative top-left) of an X11 window, or `None`
@@ -7959,23 +7967,29 @@ fn x11_top_level_geometry(xid: u64) -> Option<(i32, i32, i32, i32)> {
 }
 
 /// The screen offset that turns an element's `CoordType::Window` extents
-/// into screen coordinates, and on X11 the client-side-decorated window it
-/// came from.
+/// into screen coordinates, and the window that draws its own decorations it
+/// came from, on X11 and GNOME.
 #[derive(Clone, Copy, Debug)]
 struct WindowOffset {
     /// Screen point of `Window` (0, 0) as assumed before any measurement:
     /// the compositor origin on Wayland; on X11 the client window's origin
     /// plus the `_GTK_FRAME_EXTENTS` inset.
     offset: (i32, i32),
-    /// The X11 window behind `offset`. Its toolkit's real root is measured
+    /// The window behind `offset`. Its toolkit's real root is measured
     /// per window with [`csd_origin::csd_window_offset`], which callers
     /// that can read the frame accessible prefer over `offset`.
     csd: Option<csd_origin::CsdWindow>,
+    /// The Sway window behind `offset`, which callers measure the same way.
+    sway: Option<csd_origin::SwayContent>,
 }
 
 impl WindowOffset {
     fn fixed(offset: (i32, i32)) -> Self {
-        Self { offset, csd: None }
+        Self {
+            offset,
+            csd: None,
+            sway: None,
+        }
     }
 
     /// The offset for an element of this window, measured from the frame
@@ -7983,6 +7997,9 @@ impl WindowOffset {
     /// [`csd_origin::csd_window_offset`]). Without a CSD window this is
     /// `offset`, rebased by a negative renderer frame origin as before.
     fn resolve(&self, pid: u32, frame_window: Option<(i32, i32, i32, i32)>) -> (i32, i32) {
+        if let Some(window) = &self.sway {
+            return window.offset(pid, frame_window);
+        }
         match &self.csd {
             Some(window) => csd_origin::csd_window_offset(pid, window, frame_window),
             None => rebase_renderer_window_offset(
@@ -8030,6 +8047,21 @@ fn window_to_screen_offset(pid: u32, xid: u64, title: Option<&str>) -> Option<Wi
         // this reconstructs real screen coords — the GNOME analogue of the X11
         // `_GTK_FRAME_EXTENTS` path below. `None` (no extension) keeps the
         // legacy Screen path (still (0,0), but no worse than before).
+        if let Some(window) = csd_origin::CsdWindow::from_gnome(pid, xid) {
+            return Some(WindowOffset {
+                offset: window.legacy_offset(),
+                csd: Some(window),
+                sway: None,
+            });
+        }
+        if let Some(window) = sway_window(pid, xid) {
+            let content = csd_origin::SwayContent::of(&window);
+            return Some(WindowOffset {
+                offset: content.origin,
+                csd: None,
+                sway: Some(content),
+            });
+        }
         let authoritative = authoritative_wayland_origin(pid, xid, title);
         // AT-SPI discovery can only guess a native Wayland origin when the
         // compositor exposes no geometry. Keep that observation as the final
@@ -8057,7 +8089,18 @@ fn window_to_screen_offset(pid: u32, xid: u64, title: Option<&str>) -> Option<Wi
     Some(WindowOffset {
         offset: window.legacy_offset(),
         csd: Some(window),
+        sway: None,
     })
+}
+
+/// Window `xid` of `pid` in Sway's tree, or without one the process's window
+/// most likely meant. `None` outside a Sway session.
+fn sway_window(pid: u32, xid: u64) -> Option<crate::wayland::sway_ipc::Window> {
+    use crate::wayland::sway_ipc::{window_for_id, window_for_pid};
+    (xid != 0)
+        .then(|| window_for_id(xid).filter(|window| window.pid == pid))
+        .flatten()
+        .or_else(|| window_for_pid(pid))
 }
 
 /// Resolve a native Wayland window origin from compositor-owned metadata.
@@ -8157,10 +8200,9 @@ async fn web_document_origin_for_visited(
     if !crate::wayland::is_wayland() {
         return None;
     }
-    let sway_window = crate::wayland::sway_ipc::window_for_pid(pid);
-    let compositor = sway_window
-        .as_ref()
-        .map(|window| (window.content_x, window.content_y));
+    let sway_window = sway_window(pid, xid);
+    // The window's own offset already starts at the app's area.
+    let compositor = sway_window.as_ref().map(|_| (0, 0));
     let document_is_separate = visited.iter().any(|node| {
         scoped_frame.is_none_or(|scope| node.frame_ordinal == scope) && node.on_web_process_bus
     });
@@ -8199,10 +8241,12 @@ async fn web_document_origin_for_visited(
                             (Some((_, 0)), Some(window))
                                 if width > 0
                                     && height > 0
-                                    && (i64::from(window.width) - i64::from(width)).abs() <= 4
-                                    && i64::from(window.height) > i64::from(height) =>
+                                    && (i64::from(window.content_width) - i64::from(width))
+                                        .abs()
+                                        <= 4
+                                    && i64::from(window.content_height) > i64::from(height) =>
                             {
-                                (i64::from(window.height) - i64::from(height))
+                                (i64::from(window.content_height) - i64::from(height))
                                     .min(i64::from(i32::MAX)) as i32
                             }
                             _ => 0,
@@ -8319,6 +8363,54 @@ async fn frame_window_extents(
     call(component.get_extents(CoordType::Window)).await?.ok()
 }
 
+/// The `Window` extents that [`WindowOffset::resolve`] compares with the
+/// compositor's box of the window: the frame accessible's.
+///
+/// GTK 3 counts the shadow of a floating window that draws its own title bar
+/// into the frame, and Sway does not report the shadow. There the topmost child
+/// as wide as the app's area, the title bar, shows where that area starts.
+async fn window_box_extents(
+    visited: &[Visited<'_>],
+    scoped_frame: Option<usize>,
+    offset: &WindowOffset,
+) -> Option<(i32, i32, i32, i32)> {
+    let frame = frame_window_extents(visited, scoped_frame).await?;
+    let Some(content) = offset
+        .sway
+        .as_ref()
+        .filter(|window| window.is_inside(frame))
+    else {
+        return Some(frame);
+    };
+    let place = visited.iter().position(|node| {
+        scoped_frame.is_none_or(|scope| node.frame_ordinal == scope)
+            && node.has_component
+            && is_window_role(&node.role)
+    })?;
+    let depth = visited[place].depth;
+    let children = visited[place + 1..]
+        .iter()
+        .take_while(|node| node.depth > depth)
+        .filter(|node| node.depth <= depth + 2 && node.has_component)
+        .take(12);
+    let mut top: Option<(i32, i32)> = None;
+    for child in children {
+        let Some(Ok(proxies)) = call(child.acc.proxies()).await else {
+            continue;
+        };
+        let Some(Ok(component)) = call(proxies.component()).await else {
+            continue;
+        };
+        if let Some(Ok((x, y, width, _))) = call(component.get_extents(CoordType::Window)).await {
+            if width == content.size.0 && top.is_none_or(|(_, highest)| y < highest) {
+                top = Some((x, y));
+            }
+        }
+    }
+    let (x, y) = top?;
+    Some((x, y, content.size.0, content.size.1))
+}
+
 /// Screen-coordinate bounds for the exact visited sequence rendered into the
 /// current snapshot. Nodes without a usable Component interface, or whose
 /// extents query fails/times out, are omitted rather than borrowing another
@@ -8422,14 +8514,12 @@ async fn element_bounds_for_visited(
     // internal frame whose origin is not (0,0) (Chromium commonly reports a
     // negative title-bar offset); `resolve` normalizes that frame to the
     // compositor window origin. Native GTK reports (0,0), a no-op there.
-    let window_frame_extents = if offset.is_some() {
-        frame_window_extents(visited, scoped_frame).await
-    } else {
-        None
+    let window_frame_extents = match &window_offset {
+        Some(offset) => window_box_extents(visited, scoped_frame, offset).await,
+        None => None,
     };
-    // Add compositor decorations and the embedded document origin for web
-    // descendants only. Electron commonly contributes zero for both; WebKitGTK
-    // under Sway needs the sum.
+    // Add the embedded document origin for web descendants only. Electron
+    // commonly contributes zero; WebKitGTK's documents have their own.
     let web_document_origin = if offset.is_some() {
         web_document_origin_for_visited(visited, pid, xid, scoped_frame).await
     } else {

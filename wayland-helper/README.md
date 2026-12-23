@@ -2,8 +2,8 @@
 
 A small GNOME Shell extension that lets pincer get **pixel coordinates**,
 activate an exact target window, capture the compositor stage, and draw the
-**agent cursor** on GNOME Mutter Wayland. A normal Wayland client cannot do
-these things globally.
+**agent cursor** and `annotate_screen` drawings on GNOME Mutter Wayland. A
+normal Wayland client cannot do these things globally.
 
 It exposes `org.pincer.WinRects` on the session bus:
 
@@ -11,11 +11,14 @@ It exposes `org.pincer.WinRects` on the session bus:
   accepts it after resolving the immutable D-Bus owner and proving the owner is
   the current user's system-installed `gnome-shell` process.
 - `GetRects() -> json`: every window's frame geometry and surface-buffer
-  origin. pincer combines the buffer origin with AT-SPI
-  `CoordType::Window` per-widget coords: `screen = origin + window_xy`. This is
-  the GNOME analogue of the X11 `_GTK_FRAME_EXTENTS` reconstruction (AT-SPI's
-  `CoordType::Screen` is `(0,0)` for every widget on Mutter). Keeping the frame
-  and buffer origins separate accounts for GTK client-side shadows.
+  origin. API 12 adds the buffer's size, whether the window is an Xwayland
+  client, and its monitor's scale. pincer adds AT-SPI `CoordType::Window`
+  per-widget coords to the frame's or the buffer's origin: GTK 4 counts from
+  the frame, GTK 3 from the buffer, client-side shadow included, and pincer
+  tells which from the size of the app's own frame accessible. This is the
+  GNOME analogue of the X11 `_GTK_FRAME_EXTENTS` reconstruction. For a native
+  window AT-SPI's `CoordType::Screen` is no screen position on Mutter: GTK 4
+  answers `(0,0)` for every widget and GTK 3 the window coords again.
 - `Activate(id) -> bool`: activate one Shell stable-sequence window and report
   whether the request was accepted. pincer verifies focus through a second
   `GetRects` snapshot before sending focus-bound portal/libei input, preventing
@@ -60,6 +63,17 @@ It exposes `org.pincer.WinRects` on the session bus:
   (`cursor.badges`), and only to a helper that reports API 11 or newer; with
   an older helper the minimal badge keeps the foreground chip from
   `SetCursorState` and shows no key combo.
+- `ShowAnnotation(session,id,pid,png,x,y,width,height)` (API 12, signature
+  `suuaydddd`): show a PNG over that part of window `id`, in logical pixels
+  from its frame's corner. A caller has one drawing per `session`; a new one
+  replaces it. The drawing is a child of the window's own actor, so the Shell
+  moves, hides and covers it with the window, and it takes no input. It ends
+  when the window closes or changes size, when a window other than this one and
+  the one focused at the call keeps the focus for 300 ms, when the caller
+  leaves the bus, and when the helper is disabled. The helper's own captures
+  leave drawings out; overview thumbnails and screen sharing show them.
+- `ClearAnnotation(session) -> bool` / `HasAnnotation(session) -> bool`
+  (API 12): remove the caller's drawing, or say whether it is still there.
 
 The agent cursor is `pincer.default` as the Rust overlay draws it on X11,
 ported to Cairo by hand from
@@ -111,6 +125,9 @@ than falling back to a stage crop that could show another app. With an older
 helper it still crops the stage to the window frame, which shows whatever
 covers the window. Re-run the installer to get per-window capture.
 
+`annotate_screen` requires helper API 12. With an older helper pincer does not
+offer the tool; re-run the installer, then reload the GNOME session.
+
 The semantic cursor requires helper v8. When an older helper is still loaded,
 pincer does not draw its legacy cursor. Re-run the helper installer, then
 reload the GNOME session so the new compositor-owned artwork becomes active.
@@ -148,8 +165,8 @@ serve every Pincer client, older or newer:
   and 10 are the method sets first defined in T3 Code's Linux patch to Cua
   Driver 0.34.0
   ([pingdotgg/t3code#16975](https://github.com/pingdotgg/t3code/pull/16975)),
-  which upstream adopted unchanged before this fork was taken. Version 11 was
-  first defined in this fork. Numbers after 10 are not coordinated with
+  which upstream adopted unchanged before this fork was taken. Versions 11 and
+  12 were first defined in this fork. Numbers after 10 are not coordinated with
   upstream's `winrects@cua`, so the same number on the two helpers need not
   mean the same methods.
 - Installers never downgrade. `install.sh` and the pincer installers keep
@@ -162,6 +179,7 @@ serve every Pincer client, older or newer:
 | 9       | `CaptureWindow(id,pid)`                                            |
 | 10      | `CaptureWindowPreview(id,pid,max_dimension)`                       |
 | 11      | `ShowMinimalChip(keys,mac,foreground)`; lists GNOME Shell 51       |
+| 12      | `ShowAnnotation`, `ClearAnnotation`, `HasAnnotation`               |
 
 ## Other compositors
 

@@ -925,18 +925,7 @@ pub fn capture(address: u64, pid: Option<u32>) -> Result<Vec<u8>> {
     // Keep the established window-local logical coordinate contract. Physical
     // toplevel buffers can use a fractional render scale; do not make callers
     // infer it from a monitor mode or apply an output-origin offset.
-    let image = image::load_from_memory(&bytes)?;
-    if image.width() == before.width && image.height() == before.height {
-        return Ok(bytes);
-    }
-    let image = image.resize_exact(
-        before.width,
-        before.height,
-        image::imageops::FilterType::Triangle,
-    );
-    let mut out = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut out, image::ImageFormat::Png)?;
-    Ok(out.into_inner())
+    super::logical_size_png(bytes, (before.width, before.height))
 }
 
 #[cfg(test)]

@@ -321,28 +321,29 @@ fn parse_first_u32(raw: &str) -> Option<u32> {
         .ok()
 }
 
-fn current_uid() -> u32 {
+pub(super) fn current_uid() -> u32 {
     std::fs::metadata(format!("/proc/{}", std::process::id()))
         .map(|meta| meta.uid())
         .unwrap_or(u32::MAX)
 }
 
 fn is_trusted_kwin(pid: u32, helper_owner: &str) -> bool {
+    if !is_kwin_process(pid) {
+        return false;
+    }
+    let Some(owner_raw) = dbus_call("GetNameOwner", &[KWIN_DEST.to_owned()]) else {
+        return false;
+    };
+    parse_quoted_string(&owner_raw).as_deref() == Some(helper_owner)
+}
+
+/// Whether `pid` runs the system's `kwin_wayland`. Its executable cannot be
+/// read where KWin has file capabilities; the name alone decides there.
+pub(super) fn is_kwin_process(pid: u32) -> bool {
     let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok();
     if comm.as_deref().map(str::trim) != Some("kwin_wayland") {
         return false;
     }
-
-    let Some(owner_raw) = dbus_call("GetNameOwner", &[KWIN_DEST.to_owned()]) else {
-        return false;
-    };
-    let Some(kwin_owner) = parse_quoted_string(&owner_raw) else {
-        return false;
-    };
-    if kwin_owner != helper_owner {
-        return false;
-    }
-
     let executable = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
     match executable {
         Some(path) => {

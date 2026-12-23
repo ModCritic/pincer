@@ -23,6 +23,10 @@
 //! has no frame at hand (a cached element's bounds) uses what the last
 //! snapshot measured. When the comparison is unclear the caller keeps the
 //! earlier assumption: (0, 0) at the visible frame.
+//!
+//! A native Wayland window on GNOME has the same two boxes, its buffer in place
+//! of the X window, and GTK measures the same there: GTK 3.24 roots at the
+//! buffer, GTK 4.24 at the visible frame (GNOME Shell 51.1, 2026-12-22).
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -69,7 +73,8 @@ pub(crate) enum WindowCoordRoot {
     VisibleFrame,
 }
 
-/// An X11 client window that carries `_GTK_FRAME_EXTENTS`.
+/// An X11 client window that carries `_GTK_FRAME_EXTENTS`, or a native
+/// Wayland window on GNOME; for that one, read "X window" as its buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CsdWindow {
     pub xid: u64,
@@ -117,6 +122,24 @@ impl CsdWindow {
             origin: (i32::from(trans.dst_x), i32::from(trans.dst_y)),
             size: (i32::from(geom.width), i32::from(geom.height)),
             extents,
+        })
+    }
+
+    /// Window `xid` of `pid` (0: its first one) from the GNOME Shell helper.
+    /// `None` for an Xwayland client, whose `Screen` extents are right.
+    pub(crate) fn from_gnome(pid: u32, xid: u64) -> Option<Self> {
+        let window = crate::wayland::shell_helper::native_window(pid, xid)?;
+        let ([fx, fy, fw, fh], [bx, by, bw, bh]) = (window.frame, window.buffer);
+        Some(Self {
+            xid: window.id,
+            origin: (bx, by),
+            size: (bw, bh),
+            extents: FrameExtents {
+                left: fx - bx,
+                right: bx + bw - fx - fw,
+                top: fy - by,
+                bottom: by + bh - fy - fh,
+            },
         })
     }
 
@@ -182,6 +205,71 @@ impl CsdWindow {
     }
 }
 
+/// The area of a Sway window that its app draws in.
+///
+/// Sway reports that box and not where the app's coordinates start in it, so
+/// this is measured too: `Window` extents of a box with the area's own size are
+/// where that area starts. Measured on Sway 1.12, 2026-12-22:
+///
+/// | toolkit                         | tiled        | floating |
+/// |---------------------------------|--------------|----------|
+/// | GTK 3.24 with Sway's title bar  | 0,0          | 0,0      |
+/// | Firefox 159                     | 20,20        | 26,23    |
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SwayContent {
+    pub id: u64,
+    /// Where the area starts, in the desktop's logical pixels.
+    pub origin: (i32, i32),
+    pub size: (i32, i32),
+}
+
+impl SwayContent {
+    pub(crate) fn of(window: &crate::wayland::sway_ipc::Window) -> Self {
+        Self {
+            id: window.id,
+            origin: (window.x + window.content_x, window.y + window.content_y),
+            size: (window.content_width as i32, window.content_height as i32),
+        }
+    }
+
+    /// Whether `frame_window`, a frame accessible's extents, holds this area
+    /// and more, as with a shadow.
+    pub(crate) fn is_inside(&self, frame_window: (i32, i32, i32, i32)) -> bool {
+        let (_, _, width, height) = frame_window;
+        width > self.size.0 + TOLERANCE_PX && height > self.size.1 + TOLERANCE_PX
+    }
+
+    /// The screen offset to add to `Window` extents of the window's elements.
+    /// Uses `frame_window` when it has the area's size, else what the last such
+    /// measurement of this window found, else takes both to start together.
+    pub(crate) fn offset(
+        &self,
+        pid: u32,
+        frame_window: Option<(i32, i32, i32, i32)>,
+    ) -> (i32, i32) {
+        /// By process and window.
+        type Starts = HashMap<(u32, u64), (i32, i32)>;
+        static STARTS: Mutex<Option<Starts>> = Mutex::new(None);
+        let near = |a: i32, b: i32| (a - b).abs() <= TOLERANCE_PX;
+        let measured = frame_window
+            .filter(|(_, _, w, h)| near(*w, self.size.0) && near(*h, self.size.1))
+            .map(|(x, y, _, _)| (x, y));
+        let mut starts = STARTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let starts = starts.get_or_insert_with(HashMap::new);
+        let key = (pid, self.id);
+        if let Some(start) = measured {
+            if starts.len() >= CACHE_CAP && !starts.contains_key(&key) {
+                starts.clear();
+            }
+            starts.insert(key, start);
+        }
+        let (x, y) = measured
+            .or_else(|| starts.get(&key).copied())
+            .unwrap_or((0, 0));
+        (self.origin.0 - x, self.origin.1 - y)
+    }
+}
+
 fn roots() -> &'static Mutex<HashMap<(u32, u64), WindowCoordRoot>> {
     static ROOTS: OnceLock<Mutex<HashMap<(u32, u64), WindowCoordRoot>>> = OnceLock::new();
     ROOTS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -243,6 +331,30 @@ fn resolve_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sway_window_is_measured_from_a_box_of_its_size() {
+        let window = |id, size| SwayContent {
+            id,
+            origin: (302, 227),
+            size,
+        };
+        // Firefox tiled, then floating: its frame starts inside its shadow.
+        let firefox = window(1, (1596, 971));
+        assert_eq!(
+            firefox.offset(7, Some((20, 20, 1596, 971))),
+            (302 - 20, 227 - 20)
+        );
+        assert_eq!(firefox.offset(7, None), (282, 207), "remembered");
+        assert_eq!(firefox.offset(8, None), (302, 227), "another process");
+        // GTK 3 with Sway's title bar.
+        let plain = window(2, (640, 460));
+        assert_eq!(plain.offset(7, Some((0, 0, 640, 460))), (302, 227));
+        // A frame with its shadow says nothing about where the window starts.
+        assert!(plain.is_inside((0, 0, 692, 512)));
+        assert!(!plain.is_inside((0, 0, 640, 460)));
+        assert_eq!(plain.offset(9, Some((0, 0, 692, 512))), (302, 227));
+    }
 
     fn window(origin: (i32, i32), size: (i32, i32), extents: [i32; 4]) -> CsdWindow {
         let [left, right, top, bottom] = extents;

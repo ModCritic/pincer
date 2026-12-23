@@ -392,7 +392,7 @@ impl Tool for AnnotateScreenTool {
                     Place shapes by element_token where you can. x, y, width, height and points are \
                     pixels of the window's latest get_window_state screenshot. The result shows the \
                     drawing on a capture of the window, so check that it is in the right place; \
-                    get_window_state and get_desktop_state leave it out. X11 only."
+                    get_window_state and get_desktop_state leave it out."
                     .into(),
                 input_schema: json!({"type":"object","required":["shapes"],"properties":{
                     "session": pincer_core::tool_schema::session_schema(),
@@ -409,7 +409,7 @@ impl Tool for AnnotateScreenTool {
                             "points":{"type":"array","maxItems":MAX_POINTS,"items":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"description":"[[x,y],...] of an arrow, line or freehand stroke. Freehand is smoothed; one point is a dot."},
                             "text":{"type":"string","description":"The text of a text shape; on any other shape, a label placed beside it. One line, at most 120 characters."},
                             "color":{"type":"string","description":format!("{color}. Default: the call's color.")},
-                            "size":{"type":"number","minimum":1,"maximum":60,"description":"Brush width in screen pixels; labels grow with it. Default: the call's size."}
+                            "size":{"type":"number","minimum":1,"maximum":60,"description":"Brush width in screenshot pixels; labels grow with it. Default: the call's size."}
                         }}},
                     "color":{"type":"string","description":format!("Color of shapes that name none: {color}. Default red.")},
                     "size":{"type":"number","minimum":1,"maximum":60,"description":"Brush width of shapes that name none (default 5)."},
@@ -463,7 +463,12 @@ impl Tool for AnnotateScreenTool {
             None => from_token
                 .filter(|(_, id)| *id == xid)
                 .and_then(|(pid, _)| u32::try_from(pid).ok())
-                .or_else(|| crate::x11::window_pid(xid)),
+                .or_else(|| {
+                    if crate::wayland::is_wayland() {
+                        return None;
+                    }
+                    crate::x11::window_pid(xid)
+                }),
         };
         let Some(pid) = pid else {
             return refused("invalid_arguments", "pass the window's pid");
@@ -473,7 +478,7 @@ impl Tool for AnnotateScreenTool {
         let by_pixels = plans
             .iter()
             .any(|plan| !matches!(plan.place, Place::Element(_)));
-        let (offset, scale) = if by_pixels {
+        let (offset, zoom) = if by_pixels {
             match resolve_window_points(
                 &self.state,
                 &args,
@@ -490,7 +495,7 @@ impl Tool for AnnotateScreenTool {
         } else {
             ((0.0, 0.0), 1.0)
         };
-        let to_window = move |(x, y): (f64, f64)| (offset.0 + x * scale, offset.1 + y * scale);
+        let to_window = move |(x, y): (f64, f64)| (offset.0 + x * zoom, offset.1 + y * zoom);
 
         let mut elements = Vec::with_capacity(plans.len());
         for (index, plan) in plans.iter().enumerate() {
@@ -524,14 +529,31 @@ impl Tool for AnnotateScreenTool {
         let drawn = plans.clone();
         let result =
             spawn_blocking_bounded("drawing on the screen", ELEMENT_AX_BUDGET, move || {
-                let Some(info) = crate::x11::window_info(xid) else {
+                let native = crate::wayland::is_wayland();
+                let info = if native {
+                    crate::wayland::list_windows_dispatch(Some(pid))
+                        .into_iter()
+                        .find(|window| window.xid == xid)
+                } else {
+                    crate::x11::window_info(xid)
+                };
+                let Some(info) = info else {
                     return Ok(Err(refused(
                         "window_not_found",
                         format!("window {xid} is closed; refresh list_windows"),
                     )));
                 };
-                let window = (f64::from(info.width), f64::from(info.height));
-                let origin = window_local_to_screen(xid, 0.0, 0.0)?;
+                // Before the drawing goes up: on a screen without a compositing
+                // manager the capture would hold it already.
+                let overlays = if native {
+                    WindowOverlays::default()
+                } else {
+                    window_overlays(pid, xid)
+                };
+                let capture = capture_window_image(xid, pid, &overlays);
+                let size = (info.width, info.height);
+                let window = (f64::from(size.0), f64::from(size.1));
+                let origin = (f64::from(info.x), f64::from(info.y));
                 let mut all = Vec::new();
                 for (index, (plan, element)) in drawn.iter().zip(&elements).enumerate() {
                     let target = match element {
@@ -580,7 +602,7 @@ impl Tool for AnnotateScreenTool {
                         }
                         Place::Area(area) => {
                             let (x, y) = to_window((area[0], area[1]));
-                            *area = [x, y, area[2] * scale, area[3] * scale];
+                            *area = [x, y, area[2] * zoom, area[3] * zoom];
                         }
                         Place::Element(_) => {}
                     }
@@ -600,20 +622,17 @@ impl Tool for AnnotateScreenTool {
                     }
                     all.extend(marks);
                 }
-                // Before the drawing goes up: on a screen without a compositing
-                // manager the capture would hold it already.
-                let capture = capture_window_image(xid, pid, &window_overlays(pid, xid));
-                let shown = annotation_overlay::show(&session, xid, all, add)?;
-                let focused = shown
-                    .focused
-                    .filter(|focused| *focused != xid)
-                    .and_then(crate::x11::window_info)
-                    .map(|window| window.title);
+                let target = annotation_overlay::Target {
+                    window_id: xid,
+                    pid,
+                    size,
+                };
+                let shown = annotation_overlay::show(&session, target, all, add)?;
                 let image = capture.and_then(|capture| preview(capture, &shown));
-                Ok(Ok((info.title, shown, focused, image)))
+                Ok(Ok((info.title, shown, image)))
             })
             .await;
-        let (title, shown, focused, image) = match result {
+        let (title, shown, image) = match result {
             Ok(Ok(Ok(done))) => done,
             Ok(Ok(Err(refusal))) => return refusal,
             Ok(Err(error)) => return refused("annotation_failed", error),
@@ -638,7 +657,13 @@ impl Tool for AnnotateScreenTool {
                  virtual desktop. bring_to_front shows the window."
             }
         });
-        text.push_str(&match (&focused, shown.focused) {
+        let focused_id = shown.focused.as_ref().and_then(|focused| focused.window_id);
+        let other = shown
+            .focused
+            .as_ref()
+            .filter(|_| focused_id != Some(xid))
+            .and_then(|focused| focused.title.as_deref());
+        text.push_str(&match (other, &shown.focused) {
             (Some(other), _) => format!(
                 " It stays while the focus is on this window or on {}, which has it now.",
                 quoted_title(other)
@@ -676,7 +701,7 @@ impl Tool for AnnotateScreenTool {
                     Visibility::Partly => "partly",
                     Visibility::Hidden => "hidden",
                 },
-                "focused_window_id": shown.focused,
+                "focused_window_id": focused_id,
             })),
             action_record: None,
         }
