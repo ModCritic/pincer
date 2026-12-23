@@ -86,7 +86,12 @@ pub(super) fn show(
             Err(mpsc::RecvTimeoutError::Disconnected) if Instant::now() < give_up => {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Err(_) => bail!("the drawing thread did not answer"),
+            Err(_) => {
+                // The caller hears that nothing was drawn, so nothing may show
+                // up later.
+                forget(session);
+                bail!("the drawing thread did not answer")
+            }
         }
     }
 }

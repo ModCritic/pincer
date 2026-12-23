@@ -1131,6 +1131,7 @@ name = "cursor-overlay"
 version = "0.35.4"
 dependencies = [
  "anyhow",
+ "base64",
  "fontdue",
  "image",
  "indexmap",

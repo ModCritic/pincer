@@ -973,7 +973,7 @@ unsafe fn window_info_from_uia_element(elem: &IUIAutomationElement) -> Option<Wi
     // tab title) instead of the OS-level window caption, which would diverge
     // from any caller already keyed on the GetWindowText value.
     let title_len = GetWindowTextLengthW(hwnd);
-    if title_len == 0 {
+    if title_len == 0 || crate::win32::is_pincer_overlay(hwnd) {
         return None;
     }
     let mut buf = vec![0u16; (title_len + 1) as usize];

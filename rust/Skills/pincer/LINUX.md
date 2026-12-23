@@ -294,7 +294,8 @@ user to look at: `circle` and `box` surround their target,
 Any shape but `text` takes a `text` label too. Place shapes by
 `element_token` where you can; `x`, `y`, `width`, `height` and `points` are
 pixels of the window's latest `get_window_state` screenshot. `color` and
-`size` (brush width in screenshot pixels) apply to the whole call or to one shape.
+`size` (brush width in pixels of the full-size window) apply to the whole call or
+to one shape.
 Clicks go through the drawing, it moves with the window, and the parts other
 windows cover stay hidden. It ends when the user focuses a window that is
 neither the drawn-on one nor the one that had the focus when it was drawn,

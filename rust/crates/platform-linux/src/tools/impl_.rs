@@ -217,13 +217,13 @@ pub fn build_registry_with_provider(
         r.retain_runtime_cleanup(move || {
             crate::capture_action_frame::retire_runtime(&capture_service);
             crate::wayland::hyprland_input::cleanup_runtime(&prefix);
+            crate::annotation_overlay::forget_all(&prefix);
             for cursor in cursor_registry
                 .all_states()
                 .into_iter()
                 .filter(|cursor| cursor.config.cursor_id.starts_with(&prefix))
             {
                 cursor_registry.remove(&cursor.config.cursor_id);
-                crate::annotation_overlay::forget(&cursor.config.cursor_id);
                 crate::overlay::remove_cursor(cursor.config.cursor_id);
             }
         });

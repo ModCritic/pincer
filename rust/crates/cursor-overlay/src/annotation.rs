@@ -417,6 +417,59 @@ impl FocusRule {
     }
 }
 
+/// How much of a drawing is on the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    Whole,
+    Partly,
+    /// Its window is minimized, on another virtual desktop, or covered there.
+    Hidden,
+}
+
+/// The window that had the focus when a drawing was made, which keeps the
+/// drawing when it gets the focus back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Focused {
+    /// `None` for a window that `list_windows` does not list, as a native
+    /// Wayland one in Pincer's XWayland mode.
+    pub window_id: Option<u64>,
+    pub title: Option<String>,
+}
+
+/// What a drawing call put on the screen.
+#[derive(Debug, Clone)]
+pub struct Shown {
+    /// Every mark of the drawing, earlier ones included when the call added to it.
+    pub marks: Vec<Mark>,
+    /// The part of the marked window the drawing uses, `[x, y, width, height]`.
+    pub area: [i32; 4],
+    pub visibility: Visibility,
+    pub focused: Option<Focused>,
+    /// Whether this call kept marks of an earlier one.
+    pub added: bool,
+}
+
+/// The whole-pixel part of a `size` window that `marks` paint on, or `None`
+/// when they miss it.
+pub fn drawing_area(marks: &[Mark], size: (u32, u32)) -> Option<[i32; 4]> {
+    let [x, y, w, h] = bounds(marks)?;
+    let clamp = |value: f64, limit: u32| value.clamp(0.0, f64::from(limit)) as i32;
+    let (x0, y0) = (clamp(x.floor(), size.0), clamp(y.floor(), size.1));
+    let (x1, y1) = (clamp((x + w).ceil(), size.0), clamp((y + h).ceil(), size.1));
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
+/// `marks` painted on a picture of the window's `area`, at `scale` picture
+/// pixels per window pixel.
+pub fn picture(marks: &[Mark], area: [i32; 4], scale: f64) -> anyhow::Result<Pixmap> {
+    let pixels = |size: i32| (f64::from(size) * scale).ceil() as u32;
+    let mut pixmap = Pixmap::new(pixels(area[2]), pixels(area[3]))
+        .ok_or_else(|| anyhow::anyhow!("the drawing has no size"))?;
+    let origin = (f64::from(area[0]), f64::from(area[1]));
+    paint(marks, &mut pixmap, origin, scale);
+    Ok(pixmap)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,5 +717,24 @@ mod tests {
         assert!(x > 200.0);
         let (_, y) = label_at_tail(&[(200.0, 150.0), (200.0, 50.0)], plate, window);
         assert!(y > 150.0);
+    }
+
+    #[test]
+    fn a_drawing_never_leaves_the_marked_window() {
+        let line = |from, to| {
+            [Mark {
+                shape: Shape::Line(vec![from, to]),
+                color: [255, 0, 0],
+                size: 4.0,
+            }]
+        };
+        assert_eq!(
+            drawing_area(&line((-50.0, 20.0), (900.0, 20.0)), (300, 200)),
+            Some([0, 15, 300, 10])
+        );
+        assert_eq!(
+            drawing_area(&line((400.0, 20.0), (500.0, 20.0)), (300, 200)),
+            None
+        );
     }
 }

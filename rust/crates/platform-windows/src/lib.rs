@@ -117,6 +117,8 @@ pub mod msaa;
 pub mod input;
 
 #[cfg(target_os = "windows")]
+mod annotation_overlay;
+#[cfg(target_os = "windows")]
 pub mod capture;
 mod capture_admission;
 #[cfg(target_os = "windows")]

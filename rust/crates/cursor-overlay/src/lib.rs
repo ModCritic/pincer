@@ -14,6 +14,7 @@
 //! - `SurfaceFit` — keeps each platform's overlay surface fitted to the live
 //!   display geometry, so screen-coordinate cursors stay on the pointer
 
+pub mod annotate_tool;
 pub mod annotation;
 pub mod badge_glyphs;
 pub mod badge_mode;

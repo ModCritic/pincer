@@ -15,10 +15,12 @@ mod owner;
 mod sway;
 mod x11;
 
-use std::sync::OnceLock;
+use std::collections::BTreeSet;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use anyhow::{anyhow, Result};
-use cursor_overlay::annotation::{self, Mark};
+use cursor_overlay::annotation::{drawing_area, picture, Mark};
+pub(crate) use cursor_overlay::annotation::{Focused, Shown, Visibility};
 use x11rb::protocol::xproto::Rectangle;
 
 /// The window to draw on.
@@ -28,38 +30,6 @@ pub(crate) struct Target {
     pub(crate) pid: u32,
     /// Its size in the pixels the marks are given in, those of its picture.
     pub(crate) size: (u32, u32),
-}
-
-/// How much of a drawing is on the screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Visibility {
-    Whole,
-    Partly,
-    /// Its window is minimized, on another virtual desktop, or covered there.
-    Hidden,
-}
-
-/// The window that had the focus when a drawing was made, which keeps the
-/// drawing when it gets the focus back.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Focused {
-    /// `None` for a window that `list_windows` does not list, as a native
-    /// Wayland one in XWayland mode.
-    pub(crate) window_id: Option<u64>,
-    pub(crate) title: Option<String>,
-}
-
-/// What [`show`] put on the screen.
-#[derive(Debug, Clone)]
-pub(crate) struct Shown {
-    /// Every mark of the drawing, earlier ones included when the call added to it.
-    pub(crate) marks: Vec<Mark>,
-    /// The part of the marked window the drawing uses, `[x, y, width, height]`.
-    pub(crate) area: [i32; 4],
-    pub(crate) visibility: Visibility,
-    pub(crate) focused: Option<Focused>,
-    /// Whether this call kept marks of an earlier one.
-    pub(crate) added: bool,
 }
 
 /// What draws in this session.
@@ -129,6 +99,7 @@ pub(crate) fn unavailable_reason() -> Option<&'static str> {
 pub(crate) fn show(session: &str, target: Target, marks: Vec<Mark>, add: bool) -> Result<Shown> {
     let backend = backend().map_err(|reason| anyhow!(reason))?;
     let _ = IN_USE.set(backend);
+    drawn_for().insert(session.to_owned());
     match backend {
         Backend::X11 => owner::show(x11::open, session, target, marks, add),
         Backend::Sway => owner::show(sway::open, session, target, marks, add),
@@ -145,8 +116,28 @@ pub(crate) fn clear(session: &str) -> bool {
     }
 }
 
+/// The sessions that have drawn, whether or not their drawings are still up.
+fn drawn_for() -> MutexGuard<'static, BTreeSet<String>> {
+    static SESSIONS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    SESSIONS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Remove the drawings of a runtime that shuts down, whose sessions' names all
+/// start with `prefix`, without waiting.
+pub(crate) fn forget_all(prefix: &str) {
+    let sessions: Vec<String> = drawn_for()
+        .iter()
+        .filter(|session| session.starts_with(prefix))
+        .cloned()
+        .collect();
+    for session in sessions {
+        forget(&session);
+    }
+}
+
 /// Remove `session`'s drawing without waiting, when the session ends.
 pub(crate) fn forget(session: &str) {
+    drawn_for().remove(session);
     match IN_USE.get() {
         Some(Backend::X11 | Backend::Sway) => owner::forget(session),
         Some(Backend::Gnome) => gnome::forget(session),
@@ -195,27 +186,6 @@ impl From<&Run> for Rectangle {
             height: 1,
         }
     }
-}
-
-/// The whole-pixel part of a `size` window that `marks` paint on, or `None`
-/// when they miss it.
-fn drawing_area(marks: &[Mark], size: (u32, u32)) -> Option<[i32; 4]> {
-    let [x, y, w, h] = annotation::bounds(marks)?;
-    let clamp = |value: f64, limit: u32| value.clamp(0.0, f64::from(limit)) as i32;
-    let (x0, y0) = (clamp(x.floor(), size.0), clamp(y.floor(), size.1));
-    let (x1, y1) = (clamp((x + w).ceil(), size.0), clamp((y + h).ceil(), size.1));
-    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
-}
-
-/// `marks` painted on a picture of the window's `area`, at `scale` picture
-/// pixels per window pixel.
-fn picture(marks: &[Mark], area: [i32; 4], scale: f64) -> Result<tiny_skia::Pixmap> {
-    let pixels = |size: i32| (f64::from(size) * scale).ceil() as u32;
-    let mut pixmap = tiny_skia::Pixmap::new(pixels(area[2]), pixels(area[3]))
-        .ok_or_else(|| anyhow!("the drawing has no size"))?;
-    let origin = (f64::from(area[0]), f64::from(area[1]));
-    annotation::paint(marks, &mut pixmap, origin, scale);
-    Ok(pixmap)
 }
 
 /// `frames`, windows in the desktop's logical pixels, as rects of the
@@ -287,7 +257,6 @@ fn visibility(ink: &[Run], shape: &[Run]) -> Visibility {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cursor_overlay::annotation::Shape;
 
     #[test]
     fn a_desktop_without_drawings_is_named() {
@@ -310,25 +279,6 @@ mod tests {
         ] {
             assert!(backend.unwrap_err().contains(says), "{says}");
         }
-    }
-
-    #[test]
-    fn a_drawing_never_leaves_the_marked_window() {
-        let line = |from, to| {
-            [Mark {
-                shape: Shape::Line(vec![from, to]),
-                color: [255, 0, 0],
-                size: 4.0,
-            }]
-        };
-        assert_eq!(
-            drawing_area(&line((-50.0, 20.0), (900.0, 20.0)), (300, 200)),
-            Some([0, 15, 300, 10])
-        );
-        assert_eq!(
-            drawing_area(&line((400.0, 20.0), (500.0, 20.0)), (300, 200)),
-            None
-        );
     }
 
     #[test]

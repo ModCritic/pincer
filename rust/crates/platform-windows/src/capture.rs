@@ -15,13 +15,14 @@
 //! that case), the capture tries **Windows.Graphics.Capture** (`crate::wgc`),
 //! which also reads occluded and off-screen DirectComposition windows. XAML
 //! hosts go to WGC first, before PrintWindow. When WGC fails, the last
-//! fallback is a **screen-region BitBlt**: read the window's on-screen bounds
-//! via `GetWindowRect` and BitBlt the matching pixels off the desktop DC (the
+//! fallback is a **screen-region BitBlt**: read the window's bounds on the
+//! screen and BitBlt the matching pixels off the desktop DC (the
 //! Snipping Tool's "Window" mode does the same). That fallback only works
 //! when the window is on-screen and not occluded by another window.
 
 use anyhow::{bail, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
@@ -223,27 +224,66 @@ unsafe fn target_is_obscured(target: HWND) -> bool {
     covered_samples >= 2
 }
 
+/// Where a window's screenshot is on the desktop: its bounds without the
+/// invisible resize border and one pixel of frame, as
+/// [`screenshot_window_bytes`] crops it. `None` when they are empty.
+fn picture_geometry(hwnd: HWND) -> Option<FrameGeometry> {
+    located(hwnd).map(|(_, picture)| picture)
+}
+
+/// The window's `GetWindowRect` and its [`picture_geometry`] in it.
+fn located(hwnd: HWND) -> Option<(windows::Win32::Foundation::RECT, FrameGeometry)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let bounds = |rect: RECT| (rect.left, rect.top, rect.right, rect.bottom);
+    let (mut window, mut frame, mut after) = <(RECT, RECT, RECT)>::default();
+    let mut framed = false;
+    // A window that the user drags can move between two reads.
+    for _ in 0..5 {
+        unsafe {
+            GetWindowRect(hwnd, &mut window).ok()?;
+            framed = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut frame as *mut _ as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok();
+            GetWindowRect(hwnd, &mut after).ok()?;
+        }
+        if window == after {
+            break;
+        }
+    }
+    let whole = FrameGeometry::from_bounds(bounds(window))?;
+    Some((window, whole.cropped(framed.then(|| bounds(frame)))))
+}
+
+/// [`picture_geometry`] as `[x, y, width, height]`.
+pub(crate) fn picture_rect(hwnd: HWND) -> Option<[i32; 4]> {
+    picture_place(hwnd).map(|(_, picture)| picture)
+}
+
+/// The window's `GetWindowRect` and its [`picture_rect`], read together.
+pub(crate) fn picture_place(hwnd: HWND) -> Option<(windows::Win32::Foundation::RECT, [i32; 4])> {
+    let (window, at) = located(hwnd)?;
+    Some((window, [at.left, at.top, at.width, at.height]))
+}
+
 /// Fallback capture path: BitBlt the desktop DC over the rectangle covered
 /// by `hwnd`'s on-screen bounds. Works for UWP / WinUI3 / DirectComposition
 /// surfaces that PrintWindow can't reach, as long as the window is on-screen
 /// (the daemon's typical case — see module docs).
 unsafe fn screenshot_via_screen_region(hwnd: HWND) -> Result<(Vec<u8>, i32, i32, FrameGeometry)> {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-
-    let mut rect = RECT::default();
-    GetWindowRect(hwnd, &mut rect)?;
-
-    // Under Per-Monitor V2 DPI awareness, GetWindowRect already returns
+    // Under Per-Monitor V2 DPI awareness, the window's bounds already are
     // PHYSICAL pixels (coordinate virtualization only applies to
     // DPI-unaware/system-aware processes), and BitBlt operates in physical
-    // pixels too — use the rect as-is. Scaling by DPI/96 here would shift
+    // pixels too, so use them as-is. Scaling by DPI/96 here would shift
     // and oversize the captured screen region (issue #1879).
-    let physical_left = rect.left;
-    let physical_top = rect.top;
-
-    let geometry = FrameGeometry::from_bounds((rect.left, rect.top, rect.right, rect.bottom))
+    let geometry = picture_geometry(hwnd)
         .ok_or_else(|| anyhow::anyhow!("screen-region fallback: invalid window bounds"))?;
+    let (physical_left, physical_top) = (geometry.left, geometry.top);
     let w = geometry.width;
     let h = geometry.height;
 
@@ -270,18 +310,22 @@ unsafe fn screenshot_via_screen_region(hwnd: HWND) -> Result<(Vec<u8>, i32, i32,
         bail!("screen-region fallback: SelectObject failed to select the capture bitmap");
     }
 
-    // Copy from physical screen coords into our memory DC at (0, 0).
-    let blt_ok = BitBlt(
-        mem_dc,
-        0,
-        0,
-        w,
-        h,
-        screen_dc,
-        physical_left,
-        physical_top,
-        SRCCOPY,
-    );
+    // Copy from physical screen coords into our memory DC at (0, 0). This reads
+    // the screen, where the agent's own cursor and drawings may be.
+    let blt_ok = capture_excluding_overlays(&crate::overlay::CaptureExcluder, |_| {
+        BitBlt(
+            mem_dc,
+            0,
+            0,
+            w,
+            h,
+            screen_dc,
+            physical_left,
+            physical_top,
+            SRCCOPY,
+        )
+        .map(|()| ((), ResidualCheck::Clean))
+    });
 
     let mut bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -786,9 +830,9 @@ pub fn screenshot_display_bytes_excluding_overlay() -> Result<(
     Vec<u8>,
     cursor_overlay::capture_exclusion::AgentOverlayCapture,
 )> {
-    use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
-    capture_excluding_overlays(&crate::overlay::CaptureExcluder, |_| {
-        Ok((screenshot_display_bytes()?, ResidualCheck::Clean))
+    capture_excluding_overlays(&crate::overlay::CaptureExcluder, |excluded| {
+        let check = excluded.map_or(ResidualCheck::Clean, |excluded| excluded.check());
+        Ok((screenshot_display_bytes()?, check))
     })
 }
 

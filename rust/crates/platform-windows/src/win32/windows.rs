@@ -21,12 +21,74 @@
 
 use std::collections::HashSet;
 use std::sync::Mutex;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClassNameW, GetWindow, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GW_OWNER,
+    EnumChildWindows, EnumWindows, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, SetWindowPos, GWL_EXSTYLE, GW_HWNDPREV, GW_OWNER, HWND_NOTOPMOST, HWND_TOP,
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, WS_EX_TOPMOST,
 };
+
+/// Class of the agent cursor's window.
+pub(crate) const CURSOR_CLASS: PCWSTR = w!("Pincer.AgentCursorOverlay");
+/// Class of an `annotate_screen` drawing's window.
+pub(crate) const DRAWING_CLASS: PCWSTR = w!("Pincer.Drawing");
+
+fn has_class(hwnd: HWND, class: PCWSTR) -> bool {
+    crate::input::delivery::read_class_name(hwnd.0 as u64) == unsafe { class.display() }.to_string()
+}
+
+/// Whether `hwnd` is something Pincer shows over the user's windows, in this
+/// process or another: no app window, and no cover over one.
+pub(crate) fn is_pincer_overlay(hwnd: HWND) -> bool {
+    has_class(hwnd, CURSOR_CLASS) || has_class(hwnd, DRAWING_CLASS)
+}
+
+/// Show `mine`, one of Pincer's overlays, directly above `target`, without
+/// activating either. The agent cursor goes above the drawings there.
+///
+/// Windows inserts a window below the one it is given, so this names the
+/// window now above `target`. An always-on-top target needs an always-on-top
+/// overlay; over any other target the overlay leaves that band again, or it
+/// would cover every normal window.
+pub(crate) unsafe fn insert_above(mine: HWND, target: HWND) {
+    let topmost = |window| GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+    let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    let on_top = topmost(target);
+    if topmost(mine) != on_top {
+        let band = if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let _ = SetWindowPos(mine, band, 0, 0, 0, 0, keep);
+    }
+    let is_cursor = has_class(mine, CURSOR_CLASS);
+    let mut above = GetWindow(target, GW_HWNDPREV).ok();
+    while let Some(window) = above.filter(|it| is_cursor && has_class(*it, DRAWING_CLASS)) {
+        above = GetWindow(window, GW_HWNDPREV).ok();
+    }
+    let top = if on_top { HWND_TOPMOST } else { HWND_TOP };
+    let (after, keep) = match above {
+        // Already in place; inserting a window below itself is an error.
+        Some(window) if window == mine => (HWND::default(), keep | SWP_NOZORDER),
+        above => (above.unwrap_or(top), keep),
+    };
+    let _ = SetWindowPos(mine, after, 0, 0, 0, 0, keep | SWP_SHOWWINDOW);
+}
+
+/// `hwnd`'s title, empty when it has none.
+pub(crate) fn window_title(hwnd: HWND) -> String {
+    let mut buf = vec![0u16; unsafe { GetWindowTextLengthW(hwnd) } as usize + 1];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+/// `[x, y, width, height]` of `hwnd` as the user sees it, without the invisible
+/// resize border.
+pub(crate) fn frame_rect(hwnd: HWND) -> [i32; 4] {
+    let (x, y, width, height) = get_window_bounds(hwnd);
+    [x, y, width, height]
+}
 
 #[derive(Debug, Clone)]
 pub struct WindowInfo {
@@ -333,7 +395,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
     // Invisible helper windows are not user-addressable. Iconic windows are:
     // retain them with explicit state so callers can restore them.
-    if IsWindowVisible(hwnd).0 == 0 {
+    if IsWindowVisible(hwnd).0 == 0 || is_pincer_overlay(hwnd) {
         return TRUE;
     }
     let minimized = IsIconic(hwnd).0 != 0;

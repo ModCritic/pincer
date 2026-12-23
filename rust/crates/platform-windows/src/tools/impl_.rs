@@ -1,5 +1,7 @@
 //! Real Windows tool implementations (compiled only on Windows).
 
+mod annotate;
+
 use async_trait::async_trait;
 use pincer_core::action_record::ActionTransport;
 
@@ -230,7 +232,7 @@ fn tool_result_text(result: ToolResult) -> String {
 /// The capture path (`crate::capture::screenshot_window`) takes the
 /// PrintWindow buffer (sized to `GetWindowRect`) and crops it to
 /// `DWMWA_EXTENDED_FRAME_BOUNDS` with a 1-pixel inset on each side
-/// (`DWM_CROP_INSET_PX`). So the bitmap's top-left in screen coords is
+/// ([`crate::capture::picture_rect`]). So the bitmap's top-left in screen coords is
 /// `(dwm_frame.left + 1, dwm_frame.top + 1)` — and CALLER coordinates
 /// `(px, py)` are offsets relative to that origin.
 ///
@@ -241,39 +243,11 @@ fn tool_result_text(result: ToolResult) -> String {
 /// This helper aligns the screen mapping with what the screenshot
 /// actually shows.
 ///
-/// Fallbacks: if the DWM call fails (very old Windows / shell-extension
-/// hook) we degrade to `GetWindowRect.top-left + (px, py)` — matches
-/// the capture fallback which also keeps the full PrintWindow bitmap
-/// without crop.
+/// Where the window's bounds cannot be read, the point is returned unchanged.
 fn bitmap_to_screen(hwnd: u64, px: i32, py: i32) -> (i32, i32) {
-    use windows::Win32::Foundation::{HWND, RECT};
-    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-
-    // Keep this constant in sync with `capture::DWM_CROP_INSET_PX`.
-    const DWM_CROP_INSET_PX: i32 = 1;
-    let h = HWND(hwnd as *mut _);
-    unsafe {
-        let mut dwm = RECT::default();
-        let hr = DwmGetWindowAttribute(
-            h,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut dwm as *mut _ as *mut _,
-            std::mem::size_of::<RECT>() as u32,
-        );
-        if hr.is_ok() {
-            return (
-                dwm.left + DWM_CROP_INSET_PX + px,
-                dwm.top + DWM_CROP_INSET_PX + py,
-            );
-        }
-        // Fallback path — capture also keeps the full bitmap when DWM
-        // bounds aren't available, so the bitmap origin IS GetWindowRect
-        // top-left in that branch.
-        let mut wr = RECT::default();
-        let _ = GetWindowRect(h, &mut wr);
-        (wr.left + px, wr.top + py)
-    }
+    let window = windows::Win32::Foundation::HWND(hwnd as *mut _);
+    let [x, y, ..] = crate::capture::picture_rect(window).unwrap_or_default();
+    (x + px, y + py)
 }
 
 fn screen_to_bitmap(hwnd: u64, sx: i32, sy: i32) -> (i32, i32) {
@@ -10253,6 +10227,7 @@ pub fn build_registry_with_provider(
             snapshots.retire_session_screenshots(session_id);
             cursor_registry.remove(session_id);
             crate::overlay::remove_cursor(session_id.to_owned());
+            crate::annotation_overlay::forget(session_id);
         });
     let session_revive_hook =
         pincer_core::session::register_scoped_session_revive_hook(move |session_id| {
@@ -10266,6 +10241,7 @@ pub fn build_registry_with_provider(
         let prefix = format!("__pincer_runtime_{runtime_scope}:");
         let cursor_registry = state.cursor_registry.clone();
         r.retain_runtime_cleanup(move || {
+            crate::annotation_overlay::forget_all(prefix.clone());
             for cursor in cursor_registry
                 .all_states()
                 .into_iter()
@@ -10404,6 +10380,9 @@ pub fn build_registry_with_provider(
         state: state.clone(),
     }));
     r.register(Box::new(GetAccessibilityTreeTool));
+    r.register(Box::new(annotate::AnnotateScreenTool {
+        state: state.clone(),
+    }));
     r.register(Box::new(ZoomTool {
         state: state.clone(),
     }));

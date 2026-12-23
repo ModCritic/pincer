@@ -805,6 +805,32 @@ the selected `(pid, window_id)`. Otherwise use the native UIA/PX route or
 accept the structured refusal. Firefox page mutation is not supported by the
 typed browser tools yet.
 
+## Showing the user something
+
+`annotate_screen` draws over one window for the user to look at: `circle` and
+`box` surround their target, `arrow` points at it, and `line`, `freehand` and
+`text` go where you put them. Any shape but `text` takes a `text` label too.
+Place shapes by `element_token` where you can; `x`, `y`, `width`, `height` and
+`points` are pixels of the window's latest `get_window_state` screenshot. `color`
+and `size` (brush width in pixels of the full-size window) apply to the whole
+call or to one shape.
+
+Clicks go through the drawing, it moves with the window, and the parts other
+windows cover stay hidden. While the window is minimized or on another virtual
+desktop, the drawing is hidden too. It ends when the user focuses a window that
+is neither the drawn-on one nor the one that had the focus when it was drawn,
+when the window closes or changes size, when the session ends, or when you call
+the tool again (`add:true` keeps the earlier drawing, `shapes:[]` removes it).
+A dialog of the drawn-on window, the taskbar, the Start menu and Alt+Tab do not
+end it. The user's minimize button does when Windows then gives the focus to such
+a third window. It does not follow content that scrolls, so draw again after
+scrolling. A minimized window is refused; show it with `bring_to_front` first.
+
+The result is a capture of the window with the drawing painted on it. Your
+`get_window_state`, `zoom` and `get_desktop_state` leave the drawing out, but a
+desktop capture by another Pincer process or a screen recorder shows it, and so
+does the video of a Pincer recording.
+
 ## Common failure modes (Windows-specific)
 
 - **`Session 0`**: `pincer serve` and bare `pincer mcp` refuse to

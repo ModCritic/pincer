@@ -175,9 +175,11 @@ distinct resolved action IDs.
 
 ## Complete public tool-name union
 
-The source-built macOS registry contains 45 tools. Windows adds
-`debug_window_info`. Linux adds four low-level pointer tools. The union is 50
-public tool names.
+The source-built macOS registry contains 54 tools. Windows adds
+`annotate_screen` and `debug_window_info`. Linux adds `annotate_screen`,
+`capture_series`, `move_along_path` and four low-level pointer tools, one of
+which, `parallel_mouse_drag`, is left out where the X server cannot run it. The
+union is 62 public tool names.
 
 |   # | Tool                       | Category                    | Platform                              | Primary icon intent                                                   |
 | --: | -------------------------- | --------------------------- | ------------------------------------- | --------------------------------------------------------------------- |
@@ -233,6 +235,16 @@ public tool names.
 |  50 | `mouse_drag`               | Low-level pointer           | Linux only                            | Move held pointer                                                     |
 |  51 | `mouse_button_up`          | Low-level pointer           | Linux only                            | Release button                                                        |
 |  52 | `parallel_mouse_drag`      | Multi-pointer               | Linux only                            | Concurrent drags                                                      |
+|  53 | `verify_state`             | Inspection                  | All                                   | Check predicates                                                      |
+|  54 | `invoke_menu`              | Accessibility input         | All                                   | Menu command                                                          |
+|  55 | `set_window_frame`         | Window lifecycle            | All                                   | Move and resize                                                       |
+|  56 | `clipboard_read`           | Clipboard                   | All                                   | Clipboard inspect                                                     |
+|  57 | `clipboard_write`          | Clipboard                   | All                                   | Clipboard update                                                      |
+|  58 | `run_steps`                | Batch                       | All                                   | Use the icon of each step                                             |
+|  59 | `run_script`               | Batch                       | All                                   | Use the icon of each call                                             |
+|  60 | `annotate_screen`          | User-facing overlay         | Windows/Linux                         | Draw over a window                                                    |
+|  61 | `capture_series`           | Inspection                  | Linux only                            | Timed captures                                                        |
+|  62 | `move_along_path`          | Pointer input               | Linux only                            | Real pointer along a path                                             |
 
 ## Linux low-level pointer action keys
 

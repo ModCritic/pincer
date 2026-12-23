@@ -571,8 +571,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
         }
     }
 
-    // Register window class. Class + title use the `Pincer.` namespace.
-    let class_name_w: Vec<u16> = "Pincer.AgentCursorOverlay\0".encode_utf16().collect();
+    // Register window class.
     let title_w: Vec<u16> = format!("Pincer.AgentCursorOverlay.{}\0", cfg.cursor_id)
         .encode_utf16()
         .collect();
@@ -584,7 +583,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinstance.into(),
-        lpszClassName: PCWSTR(class_name_w.as_ptr()),
+        lpszClassName: crate::win32::CURSOR_CLASS,
         ..Default::default()
     };
     unsafe {
@@ -598,7 +597,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     let hwnd = unsafe {
         CreateWindowExW(
             ex_style,
-            PCWSTR(class_name_w.as_ptr()),
+            crate::win32::CURSOR_CLASS,
             PCWSTR(title_w.as_ptr()),
             style,
             virt_x,
@@ -1443,6 +1442,10 @@ impl ZOrderEnforcer for WinZOrderEnforcer {
             use windows::Win32::Foundation::HWND;
             use windows::Win32::UI::WindowsAndMessaging::*;
 
+            // Both arms below show the window.
+            if HIDDEN_FOR_CAPTURE.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             let hwnd = HWND(self.hwnd_isize as *mut _);
 
             let pinned_target = target.and_then(|wid| {
@@ -1456,58 +1459,9 @@ impl ZOrderEnforcer for WinZOrderEnforcer {
 
             // The overlay must sit JUST above the pinned target window so the
             // user's foreground app (a different non-topmost window — say their
-            // terminal) renders on top of the overlay. Three Win32 pitfalls:
-            //
-            //   1. HWND_TOPMOST was the previous fallback. Once Windows promotes
-            //      a window into the topmost band (sets WS_EX_TOPMOST), a later
-            //      SetWindowPos with a normal target_hwnd does NOT drop it back
-            //      out — the overlay stays above EVERYTHING non-topmost (incl.
-            //      the user's foreground). That was the symptom in #1688-style
-            //      reports.
-            //   2. To drop out of the topmost band, we need an explicit
-            //      SetWindowPos(hwnd, HWND_NOTOPMOST, …) call before the real
-            //      z-order placement.
-            //   3. `SetWindowPos(hwnd, target_hwnd, …)` does NOT mean "put hwnd
-            //      above target_hwnd" — Win32 semantics are "insert hwnd
-            //      *after* target_hwnd in z-order" (i.e. one slot BELOW
-            //      target). To land overlay *above* target we have to insert
-            //      it after target's previous sibling instead — the window
-            //      currently just above target. `GetWindow(target, GW_HWNDPREV)`
-            //      returns that (or null when target is already the topmost
-            //      non-topmost window, in which case HWND_TOP raises overlay
-            //      to the top and pushes target one slot down). This is the
-            //      pitfall macOS / Linux dodge by virtue of their explicit
-            //      `orderWindow:above:` / `StackMode::ABOVE` APIs.
-            //
+            // terminal) renders on top of the overlay.
             match pinned_target {
-                Some(target) => {
-                    // Preserve the target-bound contract: normalize out of the
-                    // topmost band, then insert exactly one slot above target.
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND_NOTOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                    );
-                    let prev = GetWindow(target, GW_HWNDPREV).unwrap_or(HWND(std::ptr::null_mut()));
-                    let insert_after = if !prev.0.is_null() { prev } else { HWND_TOP };
-                    let _ = SetWindowPos(
-                        hwnd,
-                        insert_after,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE
-                            | SWP_NOSIZE
-                            | SWP_NOACTIVATE
-                            | SWP_SHOWWINDOW
-                            | SWP_NOOWNERZORDER,
-                    );
-                }
+                Some(target) => crate::win32::insert_above(hwnd, target),
                 None => {
                     // HWND_TOP is subject to the foreground lock and can leave
                     // the overlay in a stale ordinary-band slot. A temporary
@@ -1532,89 +1486,134 @@ impl ZOrderEnforcer for WinZOrderEnforcer {
 
 // ── Capture exclusion (Windows adapter of cursor_overlay::capture_exclusion) ─
 
-/// Name reported in `agent_overlay_capture.method` for the Windows mechanism.
-pub const CAPTURE_EXCLUSION_METHOD: &str = "win32_display_affinity_exclude_from_capture";
+/// The cursor window is off the screen for a capture, so nothing may show it.
+#[cfg(target_os = "windows")]
+static HIDDEN_FOR_CAPTURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-/// Keeps the overlay out of the Driver's own desktop BitBlt.
+/// Keeps the agent cursor and the `annotate_screen` drawings out of the
+/// Driver's own BitBlt of the screen, for the duration of that capture only:
+/// screen recorders and the video of a Driver recording keep showing them.
 ///
-/// `WDA_EXCLUDEFROMCAPTURE` removes the window from every capture path DWM
-/// serves — GDI `BitBlt` of the screen DC included — while it stays on the
-/// monitor. It is applied only for the duration of one Driver desktop capture:
-/// a permanent affinity would also hide the cursor from screen recorders and
-/// from the Driver's own recordings, which must keep showing it.
-///
-/// The affinity is Windows 10 2004+ only. Older builds reject it; the capture
-/// then runs anyway and reports `not_excluded` with the system error.
+/// `WDA_EXCLUDEFROMCAPTURE` removes the cursor's window from every capture path
+/// DWM serves, GDI `BitBlt` of the screen DC included, while it stays on the
+/// monitor. Windows 10 refuses it for a layered window (measured on 21H2: "Not
+/// enough memory resources"), and builds before 2004 do not know it. The
+/// cursor's window is hidden for the capture there, as the drawings always are.
+#[cfg(target_os = "windows")]
 pub struct CaptureExcluder;
 
-impl cursor_overlay::capture_exclusion::OverlayCaptureExcluder for CaptureExcluder {
-    type Hidden = isize;
+/// What [`CaptureExcluder`] has to bring back.
+#[cfg(target_os = "windows")]
+pub struct Excluded {
+    cursor: Option<(isize, CursorExclusion)>,
+    drawings: Option<crate::annotation_overlay::HiddenForCapture>,
+}
 
-    fn exclude(&self) -> cursor_overlay::capture_exclusion::ExclusionStart<isize> {
-        use cursor_overlay::capture_exclusion::ExclusionStart;
-        let hwnd = OVERLAY_HWND.load(std::sync::atomic::Ordering::Acquire);
-        if hwnd == 0 {
-            return ExclusionStart::NotPresent;
-        }
-        match set_capture_excluded(hwnd, true) {
-            Ok(()) => ExclusionStart::Excluded {
-                method: CAPTURE_EXCLUSION_METHOD,
-                hidden: hwnd,
-            },
-            Err(reason) => ExclusionStart::Unsupported { reason },
-        }
-    }
-
-    fn restore(&self, hwnd: isize) {
-        if let Err(error) = set_capture_excluded(hwnd, false) {
-            tracing::warn!("Win32 overlay: could not restore capture visibility: {error}");
+#[cfg(target_os = "windows")]
+impl Excluded {
+    /// Whether something of Pincer's may still be in the capture.
+    pub fn check(&self) -> cursor_overlay::capture_exclusion::ResidualCheck {
+        use cursor_overlay::capture_exclusion::ResidualCheck;
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindowVisible};
+        let reason = match (self.cursor, &self.drawings) {
+            (Some((hwnd, CursorExclusion::Hidden)), _)
+                if unsafe { IsWindowVisible(HWND(hwnd as *mut _)) }.as_bool() =>
+            {
+                "the agent cursor's window did not hide"
+            }
+            (_, Some(drawings)) if !drawings.confirmed => {
+                "the annotate_screen drawings were not hidden in time"
+            }
+            _ => return ResidualCheck::Clean,
+        };
+        ResidualCheck::Residual {
+            reason: reason.into(),
         }
     }
 }
 
-/// Apply or clear `WDA_EXCLUDEFROMCAPTURE` and wait for DWM to compose a frame
-/// with the new affinity, so the very next screen read already honors it.
-/// `SetWindowDisplayAffinity` accepts any window of the calling process, not
-/// only windows of the calling thread.
 #[cfg(target_os = "windows")]
-fn set_capture_excluded(hwnd_isize: isize, excluded: bool) -> Result<(), String> {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Dwm::DwmFlush;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CursorExclusion {
+    Affinity,
+    Hidden,
+}
+
+#[cfg(target_os = "windows")]
+impl cursor_overlay::capture_exclusion::OverlayCaptureExcluder for CaptureExcluder {
+    type Hidden = Excluded;
+
+    fn exclude(&self) -> cursor_overlay::capture_exclusion::ExclusionStart<Excluded> {
+        use cursor_overlay::capture_exclusion::ExclusionStart;
+        let drawings = crate::annotation_overlay::hide_for_capture();
+        let hwnd = OVERLAY_HWND.load(std::sync::atomic::Ordering::Acquire);
+        let cursor = (hwnd != 0).then(|| {
+            let by = if set_excluded_from_capture(hwnd, true).is_ok() {
+                CursorExclusion::Affinity
+            } else {
+                set_hidden_for_capture(hwnd, true);
+                CursorExclusion::Hidden
+            };
+            (hwnd, by)
+        });
+        if cursor.is_none() && drawings.is_none() {
+            return ExclusionStart::NotPresent;
+        }
+        // One flush can land on a composition pass that started before the
+        // change; the second is the first frame composed after it.
+        for _ in 0..2 {
+            if unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_err() {
+                break;
+            }
+        }
+        ExclusionStart::Excluded {
+            method: match cursor {
+                Some((_, CursorExclusion::Affinity)) => {
+                    "win32_display_affinity_exclude_from_capture"
+                }
+                _ => "win32_hide_window",
+            },
+            hidden: Excluded { cursor, drawings },
+        }
+    }
+
+    fn restore(&self, excluded: Excluded) {
+        match excluded.cursor {
+            Some((hwnd, CursorExclusion::Affinity)) => {
+                if let Err(error) = set_excluded_from_capture(hwnd, false) {
+                    tracing::warn!("Win32 overlay: could not restore capture visibility: {error}");
+                }
+            }
+            Some((hwnd, CursorExclusion::Hidden)) => set_hidden_for_capture(hwnd, false),
+            None => {}
+        }
+    }
+}
+
+/// Apply or clear `WDA_EXCLUDEFROMCAPTURE`. `SetWindowDisplayAffinity` accepts
+/// any window of the calling process, not only windows of the calling thread.
+#[cfg(target_os = "windows")]
+fn set_excluded_from_capture(hwnd: isize, excluded: bool) -> windows::core::Result<()> {
     use windows::Win32::UI::WindowsAndMessaging::{
         SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     };
-    let hwnd = HWND(hwnd_isize as *mut _);
     let affinity = if excluded {
         WDA_EXCLUDEFROMCAPTURE
     } else {
         WDA_NONE
     };
-    unsafe { SetWindowDisplayAffinity(hwnd, affinity) }.map_err(|error| {
-        format!(
-            "SetWindowDisplayAffinity({}) failed on the agent cursor overlay: {error}; \
-             excluding it from desktop captures requires Windows 10 version 2004 or later",
-            if excluded {
-                "WDA_EXCLUDEFROMCAPTURE"
-            } else {
-                "WDA_NONE"
-            }
-        )
-    })?;
-    if excluded {
-        // One flush can land on a composition pass that started before the
-        // affinity changed; the second is the first frame composed after it.
-        for _ in 0..2 {
-            if unsafe { DwmFlush() }.is_err() {
-                break;
-            }
-        }
-    }
-    Ok(())
+    unsafe { SetWindowDisplayAffinity(windows::Win32::Foundation::HWND(hwnd as *mut _), affinity) }
 }
 
-#[cfg(not(target_os = "windows"))]
-fn set_capture_excluded(_hwnd_isize: isize, _excluded: bool) -> Result<(), String> {
-    Err("window display affinity is only available on Windows".into())
+/// Hide the cursor's window for a capture, or show it again.
+#[cfg(target_os = "windows")]
+fn set_hidden_for_capture(hwnd: isize, hidden: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE};
+    HIDDEN_FOR_CAPTURE.store(hidden, std::sync::atomic::Ordering::Release);
+    let how = if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE };
+    let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut _);
+    let _ = unsafe { ShowWindow(hwnd, how) };
 }
 
 // ── Headless unit tests for the Windows adapter ───────────────────────────

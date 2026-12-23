@@ -43,11 +43,13 @@ Changes from upstream:
   crop for `get_desktop_state`.
 - Linux gains a `move_along_path` tool, which glides the real pointer along
   lines, curves, or a formula; see [Pointer paths](#pointer-paths).
-- Linux gains an `annotate_screen` tool, which draws on the user's screen:
-  circles, arrows, freehand strokes and labels over one window, in a color and
-  brush size the model picks, until the user moves on to another window or the
-  model draws again. It works on X11 and, on Wayland, on KDE Plasma 6, GNOME and
-  Sway.
+- Linux and Windows gain an `annotate_screen` tool, which draws on the user's
+  screen: circles, arrows, freehand strokes and labels over one window, in a
+  color and brush size the model picks, until the user moves on to another window
+  or the model draws again. On Linux it works on X11 and, on Wayland, on KDE
+  Plasma 6, GNOME and Sway.
+- On Windows 10, the agent cursor stays out of `get_desktop_state` screenshots,
+  and `list_windows` no longer lists Pincer's own overlay windows.
 - On scaled Sway and GNOME screens, window screenshots are in the logical pixels
   that window positions and sizes use, as they already were on Hyprland. On Sway
   pointer actions use them too, on every monitor.

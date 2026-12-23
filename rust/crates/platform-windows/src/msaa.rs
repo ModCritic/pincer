@@ -298,7 +298,7 @@ unsafe fn variant_to_i32(v: &VARIANT) -> Option<i32> {
 
 /// Map MSAA role id → control_type string. For roles not in this list we
 /// emit `Role_<hex>` so the agent at least sees something diagnostic.
-fn role_to_control_type(role: i32) -> String {
+pub(crate) fn role_to_control_type(role: i32) -> String {
     match role {
         ROLE_SYSTEM_TITLEBAR => "TitleBar",
         ROLE_SYSTEM_MENUBAR => "MenuBar",
