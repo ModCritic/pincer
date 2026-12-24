@@ -226,7 +226,7 @@ exit_code = run_pincer(["mcp"])
 
 | Platform | Architecture | Status |
 | --- | --- | --- |
-| macOS 13+ | ARM64, x86_64, or universal | Supported |
+| macOS 13+ | ARM64, x86_64, or universal | Untested on hardware, understood to be compatible by the code |
 | Linux | x86_64 | Supported |
 | Windows | x86_64 | Supported |
 | Windows | ARM64 | Supported |

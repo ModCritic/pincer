@@ -84,8 +84,10 @@ Platform status:
 - **Linux** is where this fork is developed and tested, mainly on X11 with
   KDE Plasma.
 - **Windows** is supported.
-- **macOS** is compiled and checked: it type-checks in CI
-  (`rust/scripts/check-macos.sh`) but is not tested on real hardware.
+- **macOS** is untested on hardware but understood to be compatible by the
+  code, which type-checks in CI (`rust/scripts/check-macos.sh`). It does not
+  have the newer `annotate_screen`, `capture_series` and `move_along_path`
+  tools.
 
 See [MCP protocol and skills](docs/mcp-protocol-and-skills.md) for the modern
 stdio profile, legacy compatibility, bundled skill resources, and HTTP limits.
@@ -367,7 +369,7 @@ Contributor documentation:
 
 ## macOS process identity and permissions
 
-macOS is compiled and checked, not tested on real hardware (see
+macOS is untested on hardware (see
 [Platform status](#about-this-fork)), so the launch modes below are how the
 code is meant to run, not setups this fork has tried. This fork ships no
 prebuilt `Pincer.app`. On macOS, `scripts/install-local.sh` builds a separate
