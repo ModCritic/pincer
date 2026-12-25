@@ -10,8 +10,8 @@
 //! is no longer the foreground). 0 z-drops == no visible flash.
 //!
 //! Two actuators are compared against the SAME background target:
-//!   - control: SendInput with a brief SetForegroundWindow swap (the existing
-//!     flash path in `input/mouse.rs::send_click_synthesized`).
+//!   - control: SendInput with a brief SetForegroundWindow swap (the
+//!     flash, as in a `delivery_mode:"foreground"` click).
 //!   - inject : Track A — pointer/touch injection (InitializeTouchInjection +
 //!     InjectTouchInput), which RE showed has no foreground precondition
 //!     (NtUserInjectMouseInput gates only on per-process injection-enable, not

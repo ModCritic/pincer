@@ -2807,6 +2807,57 @@ async fn owned_endpoint_transitions_refuse_before_dispatch() {
 
 // ── Mutation routing + frame identity revalidation ──────────────────────────
 
+/// Standard permission mode proves which tab a page call is about before it
+/// runs. That proof read only the `session` label, so every page tool refused
+/// a call that left `session` out, although the schemas call it optional.
+#[tokio::test]
+async fn standard_mode_page_calls_work_in_the_default_session() {
+    use crate::authorization::PermissionMode;
+    use crate::session_authorization::{SessionAuthorizationRegistry, SessionModeCeiling};
+    let f = fixture().await;
+    let mut registry = crate::tool::ToolRegistry::new();
+    super::tools::register_browser_tools(&f.engine, &mut registry);
+    let ceiling = SessionModeCeiling::for_trusted_sessions(
+        [PermissionMode::Standard],
+        false,
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    let context = SessionAuthorizationRegistry::with_ceiling(ceiling)
+        .compatibility_context(PermissionMode::Standard, None)
+        .unwrap();
+    let call = |name: &'static str, args: Value| {
+        registry.invoke_with_context(name, args, context.clone())
+    };
+
+    let bound = call("get_browser_state", json!({ "pid": 1, "window_id": 7 })).await;
+    let bound = structured(&bound);
+    assert_eq!(bound["status"], "ok", "{bound}");
+    let target = bound["target_id"].as_str().unwrap();
+    let tab = bound["tabs"][0]["tab_id"].as_str().unwrap();
+
+    let read = call(
+        "get_browser_state",
+        json!({ "target_id": target, "tab_id": tab }),
+    )
+    .await;
+    assert_ne!(read.is_error, Some(true), "{read:?}");
+    let click = json!({ "target_id": target, "tab_id": tab, "x": 10, "y": 20 });
+    let clicked = call("browser_click", click.clone()).await;
+    assert_ne!(clicked.is_error, Some(true), "{clicked:?}");
+    assert!(!recorded_calls(&f, "Input.dispatchMouseEvent").is_empty());
+
+    // The default session owns the tab: another session's label must not
+    // reach it.
+    let sent = recorded_calls(&f, "Input.dispatchMouseEvent").len();
+    let mut labelled = click.clone();
+    labelled["session"] = json!("someone-else");
+    let refused = call("browser_click", labelled).await;
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    assert_eq!(recorded_calls(&f, "Input.dispatchMouseEvent").len(), sent);
+}
+
 #[tokio::test]
 async fn protected_browser_scope_reproves_live_origin_and_omits_sensitive_url_text() {
     let f = fixture().await;

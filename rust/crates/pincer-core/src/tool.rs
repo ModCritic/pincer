@@ -1892,17 +1892,7 @@ impl ToolRegistry {
         // caller-chosen label alone. Translate it only after authorization so
         // policy and manifests continue to evaluate the public request.
         let runtime_prefix = namespace_runtime_args(&mut args, context, evidence);
-        if session_selecting_tool(resolved_name)
-            && args.get("_session_id").and_then(Value::as_str).is_none()
-        {
-            let implicit = args
-                .get("_transport_session_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("{runtime_prefix}implicit-direct"));
-            args["_session_id"] = Value::String(implicit.clone());
-            args["_transport_session_id"] = Value::String(implicit);
-        }
+        select_default_session(resolved_name, &mut args, &runtime_prefix);
         evidence.record_input_origin(&args);
         let runtime_session = args
             .get("_session_id")
@@ -2045,7 +2035,10 @@ impl ToolRegistry {
             && (history_observation
                 || (!runtime_proves_driver_owned
                     && tool
-                        .protected_resource_ownership("private_observation", &public_args)
+                        .protected_resource_ownership(
+                    "private_observation",
+                    &attestation_args(&public_args, runtime_session.as_deref()),
+                )
                         .await
                         != ProtectedResourceOwnership::DriverOwned)
                 || context.capability_manifest().is_some())
@@ -2098,6 +2091,7 @@ impl ToolRegistry {
             // private session namespace remains transport-internal.
             args = public_args.clone();
             namespace_runtime_args(&mut args, context, evidence);
+            select_default_session(resolved_name, &mut args, &runtime_prefix);
         }
         let recording_args = recording_args_for(resolved_name, &public_args);
         if has_adapter("desktop_input")
@@ -2117,7 +2111,10 @@ impl ToolRegistry {
         }
         if has_adapter("browser_consequential_action")
             && (tool
-                .protected_resource_ownership("browser_consequential_action", &public_args)
+                .protected_resource_ownership(
+                    "browser_consequential_action",
+                    &attestation_args(&public_args, runtime_session.as_deref()),
+                )
                 .await
                 != ProtectedResourceOwnership::DriverOwned
                 || context.capability_manifest().is_some())
@@ -2155,7 +2152,10 @@ impl ToolRegistry {
         }
         if has_adapter("browser_bound_input")
             && (tool
-                .protected_resource_ownership("browser_bound_input", &public_args)
+                .protected_resource_ownership(
+                    "browser_bound_input",
+                    &attestation_args(&public_args, runtime_session.as_deref()),
+                )
                 .await
                 != ProtectedResourceOwnership::DriverOwned
                 || context.capability_manifest().is_some())
@@ -2663,6 +2663,7 @@ impl ToolRegistry {
         {
             return Ok(());
         }
+        let attested_args = attestation_args(args, lifecycle_session);
         let browser_target = args.get("target_id").and_then(Value::as_str);
         let browser_tab = args.get("tab_id").and_then(Value::as_str);
         if adapter_id == "private_observation"
@@ -2673,7 +2674,7 @@ impl ToolRegistry {
             // still have to attest their live target before dispatch.
             if browser_target.is_some()
                 && tool
-                    .protected_resource_scope("private_observation", args)
+                    .protected_resource_scope("private_observation", &attested_args)
                     .await
                     .map_err(crate::consent::ConsentError::Provider)?
                     .is_none()
@@ -2689,7 +2690,7 @@ impl ToolRegistry {
         }
         let history_resource = history_observation_resource(tool_name);
         let browser_scope = if history_resource.is_none() {
-            tool.protected_resource_scope("private_observation", args)
+            tool.protected_resource_scope("private_observation", &attested_args)
                 .await
                 .map_err(crate::consent::ConsentError::Provider)?
         } else {
@@ -3193,7 +3194,7 @@ impl ToolRegistry {
             return Ok(Value::Null);
         }
         let mut resource = tool
-            .protected_resource_scope(adapter_id, args)
+            .protected_resource_scope(adapter_id, &attestation_args(args, lifecycle_session))
             .await
             .map_err(|message| protected_scope_refusal(&message))?
             .ok_or_else(|| {
@@ -3259,7 +3260,11 @@ impl ToolRegistry {
             }
         }
         if let Err(message) = tool
-            .validate_protected_resource_scope(adapter_id, args, &validation_scope)
+            .validate_protected_resource_scope(
+                adapter_id,
+                &attestation_args(args, lifecycle_session),
+                &validation_scope,
+            )
             .await
         {
             if let Some(grant) = self.protected_resource_grants.revoke_resource(
@@ -3808,6 +3813,46 @@ fn session_requiring_tool(tool_name: &str) -> bool {
         tool_name,
         "check_permissions" | "health_report" | "get_session" | "list_sessions" | "end_session"
     )
+}
+
+/// Give a call without a `session` label the connection's default session: the
+/// transport's own, or one per runtime for a direct SDK call.
+fn select_default_session(tool_name: &str, args: &mut Value, runtime_prefix: &str) {
+    if !session_selecting_tool(tool_name)
+        || args.get("_session_id").and_then(Value::as_str).is_some()
+    {
+        return;
+    }
+    let implicit = args
+        .get("_transport_session_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{runtime_prefix}implicit-direct"));
+    args["_session_id"] = Value::String(implicit.clone());
+    args["_transport_session_id"] = Value::String(implicit);
+}
+
+/// The arguments a tool's protected-resource checks receive: the caller's
+/// public arguments and, for a call without a `session` label, the private
+/// key of the connection's default session. Browser tools need it to find the
+/// tab the call is about. `_session_id` cannot come from the caller, because
+/// `sanitize_reserved_args` strips it at the start of dispatch.
+fn attestation_args<'a>(
+    args: &'a Value,
+    runtime_session: Option<&str>,
+) -> std::borrow::Cow<'a, Value> {
+    let labelled = args
+        .get("session")
+        .and_then(Value::as_str)
+        .is_some_and(|session| !session.is_empty());
+    match runtime_session {
+        Some(session) if !labelled && args.is_object() => {
+            let mut args = args.clone();
+            args["_session_id"] = Value::String(session.to_owned());
+            std::borrow::Cow::Owned(args)
+        }
+        _ => std::borrow::Cow::Borrowed(args),
+    }
 }
 
 fn session_selecting_tool(tool_name: &str) -> bool {
@@ -5549,7 +5594,26 @@ resources:
                 .await;
             assert_ne!(result.is_error, Some(true));
         }
-        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        // Path approval rebuilds the arguments; a call without a label must
+        // still reach the tool in the default session.
+        let unlabelled = registry
+            .invoke_with_context(
+                "browser_set_input_files",
+                serde_json::json!({
+                    "target_id": "browser",
+                    "tab_id": "tab",
+                    "ref": "p1:0",
+                    "files": [&second],
+                }),
+                context.clone(),
+            )
+            .await;
+        assert_ne!(unlabelled.is_error, Some(true));
+        assert_eq!(
+            last_args.lock().unwrap().as_ref().unwrap()["_session_id"],
+            context.runtime_session_key("implicit-direct")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
         assert_eq!(provider.requests.load(Ordering::SeqCst), 0);
         let expected = std::fs::canonicalize(second)
             .unwrap()
@@ -6347,6 +6411,7 @@ resources:
         let hits = Arc::new(AtomicUsize::new(0));
         let last_args = Arc::new(Mutex::new(None));
         let registry = file_registry(None, hits.clone(), last_args.clone());
+        let context = unrestricted_context();
         let result = registry
             .invoke_with_context(
                 "browser_set_input_files",
@@ -6355,14 +6420,18 @@ resources:
                     "_session_id": "forged",
                     "files": ["/does/not/matter"]
                 }),
-                unrestricted_context(),
+                context.clone(),
             )
             .await;
         assert_ne!(result.is_error, Some(true));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         let received = last_args.lock().unwrap().clone().unwrap();
         assert!(received.get("_protected_process_fingerprint").is_none());
-        assert!(received.get("_session_id").is_none());
+        // Not "forged": the call belongs to the connection's default session.
+        assert_eq!(
+            received["_session_id"],
+            context.runtime_session_key("implicit-direct")
+        );
     }
 
     #[tokio::test]

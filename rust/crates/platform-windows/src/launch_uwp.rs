@@ -50,7 +50,6 @@ use windows::Win32::UI::Shell::{
     ApplicationActivationManager, BHID_EnumItems, IApplicationActivationManager, IEnumShellItems,
     IShellItem, IShellItem2, SHCreateItemFromParsingName, AO_NONE, SIGDN_NORMALDISPLAY,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 /// `PKEY_AppUserModel_ID` (System.AppUserModel.ID) — the property key whose
 /// string value on each `shell:AppsFolder` entry is the AUMID we need to
@@ -81,7 +80,7 @@ const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
 /// brings the newly-activated app to the foreground (same as a Start Menu
 /// click). pincer's contract is the opposite: launched apps must not
 /// steal focus from whatever the human is doing. We snapshot the pre-call
-/// foreground window with `GetForegroundWindow` and restore it after
+/// foreground window with `foreground_to_return_to` and restore it after
 /// activation returns. This matches macOS's `NSWorkspace.openApplication`
 /// + `activates=false` + `oapp` AppleEvent invariant.
 ///
@@ -120,7 +119,7 @@ pub fn launch_uwp(aumid: &str, args: &str) -> windows::core::Result<u32> {
 
     // Snapshot prior foreground BEFORE activation — that's our restore
     // target. Captured even if null; the restore step is a no-op then.
-    let prior_foreground = unsafe { GetForegroundWindow() };
+    let prior_foreground = HWND(crate::input::foreground_to_return_to(0) as *mut _);
 
     let pid = unsafe {
         manager.ActivateApplication(PCWSTR(aumid_h.as_ptr()), PCWSTR(args_h.as_ptr()), AO_NONE)?

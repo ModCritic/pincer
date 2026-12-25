@@ -6,23 +6,24 @@
 
 use anyhow::{bail, Result};
 use std::thread::sleep;
-use std::time::Duration;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    IsWindowEnabled, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChildWindowFromPointEx, GetAncestor, GetClassLongPtrW, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowLongPtrW, PostMessageW, SetCursorPos, SetWindowPos, CS_DBLCLKS,
-    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE, GWL_EXSTYLE,
-    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_TOPMOST,
+    ChildWindowFromPointEx, EnumChildWindows, GetAncestor, GetClassLongPtrW, GetCursorPos,
+    GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowTextLengthW,
+    GetWindowThreadProcessId, IsChild, IsIconic, PostMessageW, SetCursorPos, WindowFromPoint,
+    CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE,
+    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WS_CAPTION, WS_EX_TOOLWINDOW,
 };
 
 const MK_LBUTTON: u32 = 0x0001;
@@ -401,62 +402,222 @@ pub fn has_chromium_descendant(hwnd: u64) -> bool {
     scan.found
 }
 
-/// Click at **screen** coordinates `(sx, sy)` via `SendInput` against the
-/// system input queue, briefly focusing `target` so the click lands there.
-///
-/// Why this exists alongside `post_click_screen`: PostMessage(WM_LBUTTONDOWN)
-/// to Chromium-based browsers' top-level frame HWND (or Chrome_RenderWidgetHostHWND
-/// descendant) doesn't fire DOM `onclick` / `mousedown` handlers. Chromium's
-/// input thread architecture requires events with `SendInput`-queue origin —
-/// the same constraint that broke modifier-state hotkey delivery (#1614/#1618)
-/// applies to coord clicks on Chromium content (#1623).
-///
-/// `SendInput` puts the synthetic mouse events on the **system input queue**,
-/// where Chromium's input filter accepts them. The trade-off is a brief
-/// foreground swap + visible cursor jump (mitigated by saving/restoring the
-/// previous foreground HWND and previous cursor position after the click).
-///
-/// UIAccess constraint: `SetForegroundWindow` is restricted from non-UIAccess
-/// processes when not driven by user input. The `pincer-uia` worker runs
-/// at UIAccess integrity precisely so this restriction is lifted; outside the
-/// worker, the foreground swap may silently fail and SendInput land on the
-/// wrong window. No client route reaches the worker today, so reliable
-/// Chromium coord clicks need the daemon itself at UIAccess or High
-/// integrity, started interactively.
-pub fn send_click_synthesized(
-    target: u64,
-    sx: i32,
-    sy: i32,
-    count: usize,
-    button: &str,
-) -> Result<()> {
-    send_click_synthesized_mods(target, sx, sy, count, button, &[])
+/// `target` as a handle, unless it is null or its process runs at a higher
+/// integrity level, where Windows would drop the input without an error.
+fn pointer_target(target: u64) -> Result<HWND> {
+    if target == 0 {
+        bail!("invalid target hwnd");
+    }
+    if let Some(msg) = crate::input::post_message_blocked_by_uipi(target) {
+        bail!(msg);
+    }
+    Ok(HWND(target as *mut _))
 }
 
-/// Like [`send_click_synthesized`] but HOLDS the named modifier keys
-/// (cmd/shift/option/ctrl) for the duration of the click: modifier-down via
-/// SendInput before the click sequence, modifier-up after. Mirrors the macOS
-/// click `modifier` surface. Only the SendInput paths (this one and
-/// [`send_click_synthesized_active_mods`], which the click tool's foreground
-/// and desktop-scope clicks use) can carry modifiers; the background
-/// UIA-Invoke and PostMessage paths have no keyboard state to hold them, so
-/// the click tool refuses a background click that passes a `modifier` with
-/// `background_unavailable`.
-pub fn send_click_synthesized_mods(
-    target: u64,
-    sx: i32,
-    sy: i32,
-    count: usize,
-    button: &str,
-    modifiers: &[&str],
-) -> Result<()> {
-    send_click_synthesized_mods_impl(target, sx, sy, count, button, modifiers, false)
+/// How long the window order may take to follow an activation. On GitHub's
+/// Windows 11 ARM64 and Windows Server 2025 machines the target became the
+/// foreground window 1 to 7 ms before the point under the pointer was its own
+/// (2026-12-24).
+const RAISE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// When the window order has not followed an activation after this long, the
+/// target had the foreground before while another window covered it, and has to
+/// be raised separately.
+const ORDER_FOLLOWS: Duration = Duration::from_millis(50);
+
+/// How long pointer input has to wait after its target came to the front:
+/// Windows keeps sending it by the old window order for a moment, although
+/// `WindowFromPoint` already names the target. In runs of five foreground
+/// actions without a pause, a click or drag sent 7 to 17 ms after the raise
+/// reached no window and took the foreground from the target, in 8 of 9 runs
+/// on Windows 11 ARM64 and 1 of 18 on Windows Server 2025 (2026-12-25). Wheel
+/// events sent right after an activation were lost 24 of 24 times on each, 1
+/// of 12 after 30 ms, and 0 of 72 from 60 ms on.
+const INPUT_AFTER_RAISE: Duration = Duration::from_millis(100);
+
+/// How long after its press a drag checks that the target is still in front.
+/// Every press that went astray had taken the foreground from it by then.
+const PRESS_CHECK: Duration = Duration::from_millis(40);
+
+/// How long the target keeps the foreground and the pointer after the input.
+/// Retained-mode frameworks establish capture and focus on mouse-down, and can
+/// lose the click if the pointer or the foreground moves away while those
+/// messages are still queued.
+const ACTIVE_SETTLE: Duration = Duration::from_millis(120);
+
+/// Bring `target` to the front for input at screen point (`sx`, `sy`), and
+/// check that input there reaches it. Windows sends pointer input to the
+/// window it finds at the point, so without the check it could land in a
+/// window that covers the target. The caller gives the foreground back.
+fn activate_for_pointer(target: HWND, sx: i32, sy: i32) -> Result<crate::win32::ForegroundTarget> {
+    if unsafe { IsIconic(target) }.as_bool() {
+        bail!(
+            "foreground_unavailable: window_id {} is minimized, so it has no point on the screen \
+             to act on; no mouse input was sent. Restore it with bring_to_front first",
+            target.0 as usize
+        );
+    }
+    if takes_no_input_at(target, sx, sy) {
+        bail!(unreachable_point(target, sx, sy));
+    }
+    // A return that is still running could take the target from the front
+    // between this look and the activation below.
+    crate::input::stop_foreground_return_from(target);
+    let raised = unsafe { GetForegroundWindow() } != target || !pointer_reaches(target, sx, sy);
+    if !unsafe { crate::input::force_foreground_assisted(target) }.0 {
+        let actual = unsafe { GetForegroundWindow() };
+        bail!(
+            "foreground_unavailable: Windows did not activate exact target HWND {:?} \
+             (actual foreground HWND {:?}); no mouse input was sent",
+            target.0,
+            actual.0
+        );
+    }
+    let Some(identity) = crate::win32::capture_foreground_target(target.0 as usize as u64) else {
+        bail!(
+            "foreground_unavailable: exact target HWND {:?} disappeared before mouse \
+             input could be sent",
+            target.0
+        );
+    };
+    let activated = Instant::now();
+    let deadline = activated + RAISE_TIMEOUT;
+    let mut lifted = false;
+    loop {
+        let reaches = pointer_reaches(target, sx, sy);
+        let front = unsafe { GetForegroundWindow() };
+        if reaches && front == target {
+            break;
+        }
+        if !reaches && !lifted && activated.elapsed() >= ORDER_FOLLOWS {
+            crate::input::raise_in_window_order(target);
+            lifted = true;
+        }
+        if Instant::now() >= deadline {
+            if reaches {
+                bail!(
+                    "foreground_unavailable: exact target HWND {:?} lost the foreground to HWND \
+                     {:?} before any mouse input was sent",
+                    target.0,
+                    front.0
+                );
+            }
+            bail!(unreachable_point(target, sx, sy));
+        }
+        sleep(Duration::from_millis(2));
+    }
+    if raised {
+        crate::input::note_raise();
+    }
+    crate::input::wait_after_raise(INPUT_AFTER_RAISE);
+    Ok(identity)
 }
 
-/// SendInput click for an explicit foreground request. Unlike the historical
-/// z-order-assisted path, this activates the target and does not add
-/// `WS_EX_NOACTIVATE`, so retained-mode frameworks such as WPF process the
-/// system-queue pointer event. The caller owns any later foreground restore.
+/// Whether (`sx`, `sy`) is on `target` itself while it is disabled: Windows
+/// drops pointer input there, although `WindowFromPoint` names the window.
+fn takes_no_input_at(target: HWND, sx: i32, sy: i32) -> bool {
+    !unsafe { IsWindowEnabled(target) }.as_bool()
+        && unsafe { crate::input::inject::target_visible_at_point(target, sx, sy) }
+}
+
+/// Whether pointer input at (`sx`, `sy`) goes to `target` or to a popup of its
+/// own: a menu, a drop-down, a dialog.
+fn pointer_reaches(target: HWND, sx: i32, sy: i32) -> bool {
+    if unsafe { crate::input::inject::target_visible_at_point(target, sx, sy) } {
+        return !takes_no_input_at(target, sx, sy);
+    }
+    let top = unsafe { GetAncestor(WindowFromPoint(POINT { x: sx, y: sy }), GA_ROOT) };
+    !top.0.is_null() && is_popup_of(target, top)
+}
+
+/// Whether the top-level window `popup` belongs to `target`. Another window of
+/// the same app does not: a browser's picture-in-picture window covers the
+/// page below it like any other app's would.
+///
+/// Checked with real popups on GitHub's Windows Server 2025 machine
+/// (2026-12-25). WinForms, WPF, Notepad, Chrome and File Explorer menus and
+/// drop-downs were owned by their app's window. A classic context menu
+/// (`#32768`) and a combo box list (`ComboLBox`) had no owner; both were
+/// untitled tool windows without a caption, on the thread of their app's
+/// window.
+fn is_popup_of(target: HWND, popup: HWND) -> bool {
+    let mut owner = unsafe { GetWindow(popup, GW_OWNER) }.unwrap_or_default();
+    // The bound only matters if another process rebuilds the chain meanwhile.
+    for _ in 0..32 {
+        if owner.0.is_null() {
+            break;
+        }
+        // A packaged app's own window is a child of its frame.
+        if owner == target || unsafe { IsChild(target, owner) }.as_bool() {
+            return true;
+        }
+        owner = unsafe { GetWindow(owner, GW_OWNER) }.unwrap_or_default();
+    }
+    let style = unsafe { GetWindowLongW(popup, GWL_STYLE) } as u32;
+    let ex_style = unsafe { GetWindowLongW(popup, GWL_EXSTYLE) } as u32;
+    ex_style & WS_EX_TOOLWINDOW.0 != 0
+        && style & WS_CAPTION.0 != WS_CAPTION.0
+        && unsafe { GetWindowTextLengthW(popup) } == 0
+        && has_window_on_thread(target, unsafe { GetWindowThreadProcessId(popup, None) })
+}
+
+/// Whether `target` or one of its child windows runs on `thread`.
+fn has_window_on_thread(target: HWND, thread: u32) -> bool {
+    struct Search {
+        thread: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn visit(child: HWND, search: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(search.0 as *mut Search) };
+        search.found = unsafe { GetWindowThreadProcessId(child, None) } == search.thread;
+        BOOL::from(!search.found)
+    }
+    if unsafe { GetWindowThreadProcessId(target, None) } == thread {
+        return true;
+    }
+    let mut search = Search {
+        thread,
+        found: false,
+    };
+    let _ = unsafe {
+        EnumChildWindows(
+            target,
+            Some(visit),
+            LPARAM(std::ptr::from_mut(&mut search) as isize),
+        )
+    };
+    search.found
+}
+
+/// Why [`activate_for_pointer`] refused although `target` is in front.
+fn unreachable_point(target: HWND, sx: i32, sy: i32) -> String {
+    let window_id = target.0 as usize;
+    if !unsafe { IsWindowEnabled(target) }.as_bool() {
+        return format!(
+            "foreground_unavailable: window_id {window_id} is disabled, usually by a dialog it \
+             opened, so it takes no mouse input; no mouse input was sent. Act on that dialog first"
+        );
+    }
+    let top = unsafe { GetAncestor(WindowFromPoint(POINT { x: sx, y: sy }), GA_ROOT) };
+    let top_id = top.0 as usize;
+    let owner = crate::win32::window_owner_pid(top_id as u64).unwrap_or_default();
+    format!(
+        "foreground_unavailable: screen point ({sx},{sy}) belongs to window_id {top_id} (pid \
+         {owner}) even with window_id {window_id} in front, so the input would reach that window; \
+         no mouse input was sent. Either that window stays above the target, and has to be moved \
+         or closed, or the point is outside the target"
+    )
+}
+
+/// Click at a screen point through `SendInput`, for an explicit foreground
+/// request. It activates and raises `target` first, so the click reaches
+/// Chromium, which takes button events only from the system input queue, and
+/// retained-mode frameworks such as WPF. The named modifier keys
+/// (cmd/shift/option/ctrl) are held for the clicks. The pointer stays at the
+/// point, and the caller gives the foreground back.
+///
+/// `SetForegroundWindow` is restricted for processes without UIAccess, so
+/// Windows can refuse the activation; then nothing is sent and this fails.
 pub fn send_click_synthesized_active_mods(
     target: u64,
     sx: i32,
@@ -465,277 +626,179 @@ pub fn send_click_synthesized_active_mods(
     button: &str,
     modifiers: &[&str],
 ) -> Result<()> {
-    send_click_synthesized_mods_impl(target, sx, sy, count, button, modifiers, true)
+    let target = pointer_target(target)?;
+    let identity = activate_for_pointer(target, sx, sy)?;
+    press_at(sx, sy, count, button, modifiers, ACTIVE_SETTLE)?;
+    let actual = unsafe { GetForegroundWindow() };
+    if !crate::win32::foreground_matches_target_or_owned_window(identity, actual.0 as usize as u64)
+    {
+        bail!(
+            "foreground_unavailable: exact target HWND {:?} or a verified same-process \
+             post-action window was not foreground after the click \
+             (actual foreground HWND {:?})",
+            target.0,
+            actual.0
+        );
+    }
+    Ok(())
 }
 
-fn send_click_synthesized_mods_impl(
+/// Click at a screen point through `SendInput` for a background request, for
+/// controls that only take real pointer input (LibreOffice's). It neither
+/// raises nor activates `target`, so it fails when another window covers the
+/// point. The real pointer moves there and back.
+pub fn send_click_synthesized_background(
     target: u64,
     sx: i32,
     sy: i32,
     count: usize,
     button: &str,
-    modifiers: &[&str],
-    activate: bool,
 ) -> Result<()> {
-    let target = HWND(target as *mut _);
-    if target.0.is_null() {
-        bail!("invalid target hwnd");
+    let target = pointer_target(target)?;
+    if !unsafe { crate::input::inject::target_visible_at_point(target, sx, sy) } {
+        bail!(
+            "the target is occluded by another window at ({sx},{sy}), and a background click \
+             does not raise it"
+        );
     }
-    if let Some(msg) = crate::input::post_message_blocked_by_uipi(target.0 as u64) {
-        // Same UIPI defense as PostMessage path — SendInput from non-UIAccess
-        // would fail just as silently as PostMessage when target is at higher
-        // integrity. Surface the diagnostic early.
-        bail!(msg);
-    }
+    let mut prev_cursor = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut prev_cursor) };
+    let result = {
+        let _noactivate = crate::input::NoActivateGuard::arm(target);
+        press_at(sx, sy, count, button, &[], Duration::from_millis(40))
+    };
+    let _ = unsafe { SetCursorPos(prev_cursor.x, prev_cursor.y) };
+    result
+}
 
-    let (down_flag, up_flag) = match button {
+/// A pointer event at a screen point, or at the pointer when `at` is `None`.
+///
+/// Absolute coordinates always span the whole virtual desktop (`VIRTUALDESK`);
+/// without that flag they cover the primary monitor only. The math is in
+/// `crate::virtualdesk`, where tests on any platform cover it (issue #1979 has
+/// the case of a monitor left of the primary one).
+fn pointer_event(at: Option<(i32, i32)>, flags: MOUSE_EVENT_FLAGS) -> INPUT {
+    let (dx, dy, position) = match at {
+        Some((sx, sy)) => {
+            let (vd_x, vd_y, vd_w, vd_h) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+                )
+            };
+            let (dx, dy) =
+                crate::virtualdesk::to_virtualdesk_absolute(sx, sy, vd_x, vd_y, vd_w, vd_h);
+            (dx, dy, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)
+        }
+        None => (0, 0, MOUSE_EVENT_FLAGS(0)),
+    };
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: 0,
+                dwFlags: flags | position,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn button_flags(button: &str) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
+    match button {
         "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
         "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
         _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-    };
+    }
+}
 
-    // Convert screen pixel coords to normalized absolute coords spanning the
-    // virtual desktop (0..65535 across the union of all monitors). This is
-    // what `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` expects.
-    //
-    // Without VIRTUALDESK the coords are relative to the primary monitor only;
-    // multi-monitor setups would misroute. Better to always use VIRTUALDESK.
-    //
-    // Math lives in `crate::virtualdesk` so it can be unit-tested cross-platform
-    // (no Win32 runtime required) — see issue #1979 for the negative-offset
-    // multi-monitor case the tests there pin down.
-    let (vd_x, vd_y) = unsafe {
-        (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-        )
-    };
-    let (vd_w, vd_h) = unsafe {
-        (
-            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
-        )
-    };
-    let (norm_x, norm_y) =
-        crate::virtualdesk::to_virtualdesk_absolute(sx, sy, vd_x, vd_y, vd_w, vd_h);
+/// Press and release `button` `count` times at a screen point, with the named
+/// modifiers held, then wait `settle` for the window there to process it.
+fn press_at(
+    sx: i32,
+    sy: i32,
+    count: usize,
+    button: &str,
+    modifiers: &[&str],
+    settle: Duration,
+) -> Result<()> {
+    let (down_flag, up_flag) = button_flags(button);
+    // Move the pointer first, so the window's hover state matches; the move
+    // event gives Chromium's input filter a coordinated move before the press.
+    let _ = unsafe { SetCursorPos(sx, sy) };
 
-    let move_input = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: norm_x,
-                dy: norm_y,
-                mouseData: 0,
-                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let down_input = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: 0,
-                dwFlags: down_flag,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let up_input = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: 0,
-                dwFlags: up_flag,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
+    // Modifiers go through the system input queue, so apps that poll
+    // GetKeyState (WPF, Chromium) see them held.
+    let (mod_downs, mod_ups) = crate::input::keyboard::modifier_hold_inputs(modifiers);
+    let mut sent_ok = true;
+    if !mod_downs.is_empty() {
+        let sent = unsafe { SendInput(&mod_downs, std::mem::size_of::<INPUT>() as i32) };
+        sent_ok = sent as usize == mod_downs.len();
+        sleep(Duration::from_millis(5));
+    }
 
-    unsafe {
-        // Save previous foreground + cursor position so we can restore.
-        let prev_fg = GetForegroundWindow();
-        let mut prev_cursor = POINT::default();
-        let _ = GetCursorPos(&mut prev_cursor);
-
-        // Bring the target to the top of the VISIBLE z-order so the
-        // coordinate-routed SendInput mouse click lands on it — WITHOUT stealing
-        // focus. `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE)` is **lock-free**:
-        // it works from a non-UIAccess process even on a maxed foreground-lock
-        // (unlike `SetForegroundWindow`, which the lock denies), and sends no
-        // WM_ACTIVATE. `NoActivateGuard` then keeps the click itself from
-        // activating the target. This is the macOS-aligned "front → act →
-        // restore" for pointer input, done the one Windows way that doesn't
-        // need UIAccess — the technique the OG GTK path used. (Keyboard
-        // foreground still needs *real* focus; only pointer can be z-routed.)
-        // Capture whether the target was ALREADY always-on-top so we don't strip
-        // that state on restore — only demote below if WE promoted it.
-        let was_topmost = (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0 != 0;
-        if activate && !crate::input::force_foreground_assisted(target).0 {
-            let actual = GetForegroundWindow();
-            bail!(
-                "foreground_unavailable: Windows did not activate exact target HWND {:?} \
-                 (actual foreground HWND {:?}); no mouse input was sent",
-                target.0,
-                actual.0
-            );
-        }
-        let foreground_target = if activate {
-            match crate::win32::capture_foreground_target(target.0 as usize as u64) {
-                Some(target) => Some(target),
-                None => bail!(
-                    "foreground_unavailable: exact target HWND {:?} disappeared before mouse \
-                     input could be sent",
-                    target.0
-                ),
-            }
-        } else {
-            None
-        };
-        let noactivate = (!activate).then(|| crate::input::NoActivateGuard::arm(target));
-        if !activate {
-            let _ = SetWindowPos(
-                target,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            );
-        }
-
-        // Move the cursor so the OS hover state matches before the click; the
-        // MOUSEEVENTF_MOVE input ensures Chromium's input filter sees a
-        // coordinated move event.
-        let _ = SetCursorPos(sx, sy);
-
-        // Hold modifier keys (ctrl/shift/alt/win) across the click — the macOS
-        // `modifier` surface. Pressed via the system input queue so apps that
-        // poll GetKeyState (WPF, Chromium) observe the held state, then released
-        // after the click loop below.
-        let (mod_downs, mod_ups) = crate::input::keyboard::modifier_hold_inputs(modifiers);
-        let mut sent_ok = true;
-        if !mod_downs.is_empty() {
-            let sent = SendInput(&mod_downs, std::mem::size_of::<INPUT>() as i32);
-            sent_ok = sent as usize == mod_downs.len();
-            sleep(Duration::from_millis(5));
-        }
-
-        let count = count.max(1);
-        for i in 0..count {
-            if !sent_ok {
-                break;
-            }
-            // Only the move record carries absolute coordinates. Button-only
-            // records act at the current pointer position; adding ABSOLUTE to
-            // them can prevent retained-mode controls from seeing the press.
-            let events = [move_input, down_input, up_input];
-            let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
-            if sent as usize != events.len() {
-                sent_ok = false;
-                break;
-            }
-            if i + 1 < count {
-                sleep(Duration::from_millis(80));
-            }
-        }
-
-        // Release any held modifiers (reverse order) before restoring z-order.
-        if !mod_ups.is_empty() {
-            let released = SendInput(&mod_ups, std::mem::size_of::<INPUT>() as i32);
-            if released as usize != mod_ups.len() {
-                // A second release attempt is safe and reduces the chance of a
-                // partially inserted chord leaving system modifier state held.
-                let _ = SendInput(&mod_ups, std::mem::size_of::<INPUT>() as i32);
-                sent_ok = false;
-            }
-        }
-
-        // Let the target process mouse-up before any background-route restore.
-        // Retained-mode frameworks establish capture/focus on mouse-down and can
-        // lose the click if the real cursor is warped away while those queued
-        // messages are still being dispatched.
-        sleep(Duration::from_millis(if activate { 120 } else { 40 }));
-        if !was_topmost && !activate {
-            let _ = SetWindowPos(
-                target,
-                HWND_NOTOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            );
-        }
-        if !activate {
-            if !prev_fg.0.is_null() && prev_fg != target {
-                let _ = SetWindowPos(
-                    prev_fg,
-                    HWND_TOP,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
-            }
-            let _ = SetCursorPos(prev_cursor.x, prev_cursor.y);
-        }
-        drop(noactivate);
+    let count = count.max(1);
+    for i in 0..count {
         if !sent_ok {
-            bail!(
-                "SendInput inserted fewer modifier or mouse events than expected for the \
-                 foreground click."
-            );
+            break;
         }
-        if activate {
-            let actual = GetForegroundWindow();
-            if !crate::win32::foreground_matches_target_or_owned_window(
-                foreground_target.expect("foreground target captured before input"),
-                actual.0 as usize as u64,
-            ) {
-                bail!(
-                    "foreground_unavailable: exact target HWND {:?} or a verified same-process \
-                     post-action window was not foreground after the click \
-                     (actual foreground HWND {:?})",
-                    target.0,
-                    actual.0
-                );
-            }
+        // Only the move record carries absolute coordinates. Button-only
+        // records act at the current pointer position; adding ABSOLUTE to
+        // them can prevent retained-mode controls from seeing the press.
+        let events = [
+            pointer_event(Some((sx, sy)), MOUSEEVENTF_MOVE),
+            pointer_event(None, down_flag),
+            pointer_event(None, up_flag),
+        ];
+        let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
+        if sent as usize != events.len() {
+            sent_ok = false;
+            break;
+        }
+        if i + 1 < count {
+            sleep(Duration::from_millis(80));
         }
     }
 
+    if !mod_ups.is_empty() {
+        let released = unsafe { SendInput(&mod_ups, std::mem::size_of::<INPUT>() as i32) };
+        if released as usize != mod_ups.len() {
+            // A second release attempt is safe and reduces the chance of a
+            // partially inserted chord leaving system modifier state held.
+            let _ = unsafe { SendInput(&mod_ups, std::mem::size_of::<INPUT>() as i32) };
+            sent_ok = false;
+        }
+    }
+    sleep(settle);
+    if !sent_ok {
+        bail!(
+            "SendInput inserted fewer modifier or mouse events than expected for the \
+             click."
+        );
+    }
     Ok(())
 }
 
-/// Press-hold-move-release drag via `SendInput`. Companion to
-/// [`send_click_synthesized`] for the `drag` tool's `delivery_mode:"foreground"`
-/// path.
+/// Press, move and release through `SendInput`: the `drag` tool's
+/// `delivery_mode:"foreground"` path.
 ///
-/// Why a SendInput drag is needed at all: the PostMessage drag path posts
-/// `WM_LBUTTONDOWN` + `WM_MOUSEMOVE`s + `WM_LBUTTONUP` to the target HWND.
-/// PostMessage does NOT update the per-thread keyboard state that
-/// `GetKeyState(VK_LBUTTON)` reads, so frameworks that poll the button-held
-/// state during their drag handler (WPF's Thumb.IsDragging logic does this
-/// via Mouse.LeftButton, which polls GetKeyState) never observe the button
-/// as down and the drag is a no-op. SendInput goes through the system
-/// input queue and DOES update GetKeyState, so a WPF Slider thumb actually
-/// tracks the drag.
+/// A posted `WM_LBUTTONDOWN` / `WM_MOUSEMOVE` stream does not update the
+/// per-thread keyboard state that `GetKeyState(VK_LBUTTON)` reads, so
+/// frameworks that poll the button during a drag (WPF's `Thumb`, through
+/// `Mouse.LeftButton`) never see it held and the drag does nothing. `SendInput`
+/// goes through the system input queue, which updates it.
 ///
-/// Same UIAccess constraints as [`send_click_synthesized`] — the
-/// `SetForegroundWindow` swap is rejected from non-UIAccess processes
-/// when foreground-lock is active; run the daemon at UIAccess or High
-/// integrity for reliable operation.
+/// `target` is brought to the front first and must own the start point; the
+/// caller gives the foreground back. `None` is a desktop-scope drag: the
+/// points mean whatever is on the screen there, and nothing is raised.
+#[allow(clippy::too_many_arguments)]
 pub fn send_drag_synthesized(
-    target: u64,
+    target: Option<u64>,
     sx_from: i32,
     sy_from: i32,
     sx_to: i32,
@@ -744,47 +807,22 @@ pub fn send_drag_synthesized(
     steps: usize,
     button: &str,
 ) -> Result<()> {
-    let target = HWND(target as *mut _);
-    if target.0.is_null() {
-        bail!("invalid target hwnd");
-    }
-    if let Some(msg) = crate::input::post_message_blocked_by_uipi(target.0 as u64) {
-        bail!(msg);
-    }
-
-    let (down_flag, up_flag) = match button {
-        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    let start = POINT {
+        x: sx_from,
+        y: sy_from,
     };
-
-    let (vd_x, vd_y, vd_w, vd_h) = unsafe {
-        (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
-        )
+    let identity = match target {
+        Some(target) => Some(activate_for_pointer(
+            pointer_target(target)?,
+            sx_from,
+            sy_from,
+        )?),
+        None => {
+            pointer_target(unsafe { WindowFromPoint(start) }.0 as usize as u64)?;
+            None
+        }
     };
-    // Same VIRTUALDESK normalization as `send_click_synthesized`; see
-    // `crate::virtualdesk` for the math + the cross-platform unit tests.
-    let norm = |sx: i32, sy: i32| -> (i32, i32) {
-        crate::virtualdesk::to_virtualdesk_absolute(sx, sy, vd_x, vd_y, vd_w, vd_h)
-    };
-    let make_input = |dx: i32, dy: i32, flags| INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx,
-                dy,
-                mouseData: 0,
-                dwFlags: flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-
+    let (down_flag, up_flag) = button_flags(button);
     let steps = steps.max(1);
     let step_delay_ms = if steps > 1 {
         duration_ms / steps as u64
@@ -792,118 +830,61 @@ pub fn send_drag_synthesized(
         0
     };
 
-    unsafe {
-        let prev_fg = GetForegroundWindow();
-        let mut prev_cursor = POINT::default();
-        let _ = GetCursorPos(&mut prev_cursor);
+    let mut prev_cursor = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut prev_cursor) };
+    let send = |events: &[INPUT]| unsafe {
+        SendInput(events, std::mem::size_of::<INPUT>() as i32) as usize == events.len()
+    };
 
-        // Lock-free z-order raise (no focus steal) so the coordinate-routed drag
-        // lands on the target — same technique as send_click_synthesized.
-        // SetForegroundWindow is lock-denied without UIAccess and isn't needed
-        // for pointer input; NoActivateGuard keeps the press from activating it.
-        let _noact = crate::input::NoActivateGuard::arm(target);
-        // Capture whether the target was ALREADY always-on-top so we only demote
-        // below if WE promoted it (else we'd strip a legitimate topmost window).
-        let was_topmost = (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0 != 0;
-        let _ = SetWindowPos(
-            target,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-        );
-
-        // 1. Move + press at the start of the drag.
-        let (nfx, nfy) = norm(sx_from, sy_from);
-        let _ = SetCursorPos(sx_from, sy_from);
-        let prelude = [
-            make_input(nfx, nfy, MOUSEEVENTF_MOVE),
-            make_input(nfx, nfy, down_flag),
-        ];
-        let sent = SendInput(&prelude, std::mem::size_of::<INPUT>() as i32);
-        if sent as usize != prelude.len() {
-            if !was_topmost {
-                let _ = SetWindowPos(
-                    target,
-                    HWND_NOTOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
-            }
-            if !prev_fg.0.is_null() && prev_fg != target {
-                let _ = SetWindowPos(
-                    prev_fg,
-                    HWND_TOP,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
-            }
-            let _ = SetCursorPos(prev_cursor.x, prev_cursor.y);
-            bail!(
-                "SendInput drag-prelude inserted {sent}/{} events",
-                prelude.len()
-            );
-        }
-
-        // 2. Interpolate the path. SetCursorPos + MOUSEEVENTF_MOVE in lockstep
-        //    so both the visible cursor and the system input queue track the
-        //    same path — WPF's drag-handler watches GetKeyState during each
-        //    move event.
-        for i in 1..=steps {
-            let t = i as f64 / steps as f64;
-            let x = sx_from + ((sx_to - sx_from) as f64 * t).round() as i32;
-            let y = sy_from + ((sy_to - sy_from) as f64 * t).round() as i32;
-            let (nx, ny) = norm(x, y);
-            let _ = SetCursorPos(x, y);
-            let mv = [make_input(nx, ny, MOUSEEVENTF_MOVE)];
-            let _ = SendInput(&mv, std::mem::size_of::<INPUT>() as i32);
-            if step_delay_ms > 0 {
-                sleep(Duration::from_millis(step_delay_ms));
-            }
-        }
-
-        // 3. Release at the end.
-        let (ntx, nty) = norm(sx_to, sy_to);
-        let release = [make_input(ntx, nty, up_flag)];
-        let _ = SendInput(&release, std::mem::size_of::<INPUT>() as i32);
-
-        // Brief settle, then restore z-order (demote target, restack user's
-        // window — no activation) and the cursor.
-        sleep(Duration::from_millis(40));
-        if !was_topmost {
-            let _ = SetWindowPos(
-                target,
-                HWND_NOTOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            );
-        }
-        if !prev_fg.0.is_null() && prev_fg != target {
-            let _ = SetWindowPos(
-                prev_fg,
-                HWND_TOP,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            );
-        }
-        let _ = SetCursorPos(prev_cursor.x, prev_cursor.y);
-        drop(_noact);
+    // SetCursorPos and MOUSEEVENTF_MOVE in lockstep, so both the visible
+    // pointer and the system input queue follow the same path: WPF's drag
+    // handler reads GetKeyState during each move event.
+    let _ = unsafe { SetCursorPos(sx_from, sy_from) };
+    let from = Some((sx_from, sy_from));
+    if !send(&[
+        pointer_event(from, MOUSEEVENTF_MOVE),
+        pointer_event(from, down_flag),
+    ]) {
+        // The press may be the part that got in.
+        let _ = send(&[pointer_event(None, up_flag)]);
+        let _ = unsafe { SetCursorPos(prev_cursor.x, prev_cursor.y) };
+        bail!("SendInput did not insert the start of the drag");
     }
+    if let Some(identity) = identity {
+        sleep(PRESS_CHECK);
+        let actual = unsafe { GetForegroundWindow() }.0 as usize as u64;
+        if !crate::win32::foreground_matches_target_or_owned_window(identity, actual) {
+            let _ = send(&[pointer_event(None, up_flag)]);
+            let _ = unsafe { SetCursorPos(prev_cursor.x, prev_cursor.y) };
+            bail!(
+                "foreground_unavailable: the target lost the foreground to window_id {actual} \
+                 right after the drag's button press, so the press may have reached another \
+                 window; the button was released there and nothing was dragged"
+            );
+        }
+    }
+    for i in 1..=steps {
+        let t = i as f64 / steps as f64;
+        let x = sx_from + ((sx_to - sx_from) as f64 * t).round() as i32;
+        let y = sy_from + ((sy_to - sy_from) as f64 * t).round() as i32;
+        let _ = unsafe { SetCursorPos(x, y) };
+        let _ = send(&[pointer_event(Some((x, y)), MOUSEEVENTF_MOVE)]);
+        if step_delay_ms > 0 {
+            sleep(Duration::from_millis(step_delay_ms));
+        }
+    }
+    let released = send(&[pointer_event(Some((sx_to, sy_to)), up_flag)])
+        || send(&[pointer_event(None, up_flag)]);
 
+    sleep(if target.is_some() {
+        ACTIVE_SETTLE
+    } else {
+        Duration::from_millis(40)
+    });
+    let _ = unsafe { SetCursorPos(prev_cursor.x, prev_cursor.y) };
+    if !released {
+        bail!("SendInput did not insert the button release at the end of the drag");
+    }
     Ok(())
 }
 
@@ -926,57 +907,51 @@ fn wheel_mouse_data(ticks: i32) -> u32 {
 /// Synthesize a single mouse-wheel event at screen coordinates `(sx, sy)` via
 /// `SendInput`.
 ///
-/// The OS routes wheel input to the window **under the cursor**, not the
-/// foreground window, so we `SetCursorPos(sx, sy)` first to place the wheel
-/// over the intended target. `ticks` encodes both magnitude and direction:
-/// positive scrolls up (vertical) / right (horizontal), negative scrolls down /
-/// left — matching the `MOUSEEVENTF_WHEEL` / `MOUSEEVENTF_HWHEEL` convention
-/// where `mouseData = WHEEL_DELTA * ticks`.
+/// `ticks` encodes both magnitude and direction: positive scrolls up
+/// (vertical) / right (horizontal), negative scrolls down / left, matching the
+/// `MOUSEEVENTF_WHEEL` / `MOUSEEVENTF_HWHEEL` convention where
+/// `mouseData = WHEEL_DELTA * ticks`.
 ///
-/// Unlike [`send_click_synthesized`] this does NOT do a foreground swap: wheel
-/// delivery follows the cursor, so positioning the cursor is sufficient. The
-/// cursor is restored to its previous position afterward.
-pub fn send_wheel_synthesized(sx: i32, sy: i32, ticks: i32, horizontal: bool) -> Result<()> {
-    let flag = if horizontal {
-        MOUSEEVENTF_HWHEEL
-    } else {
-        MOUSEEVENTF_WHEEL
-    };
-    let mouse_data = wheel_mouse_data(ticks);
-
-    let wheel_input = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: mouse_data,
-                dwFlags: flag,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-
-    unsafe {
-        let mut prev_cursor = POINT::default();
-        let _ = GetCursorPos(&mut prev_cursor);
-
-        // Wheel routes to the window under the cursor — place it on the target.
-        let _ = SetCursorPos(sx, sy);
-
-        let events = [wheel_input];
-        let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
-        if sent as usize != events.len() {
-            let _ = SetCursorPos(prev_cursor.x, prev_cursor.y);
-            bail!("SendInput inserted {sent}/{} wheel events", events.len());
-        }
-
-        // Brief settle, then restore the cursor.
-        sleep(Duration::from_millis(20));
-        let _ = SetCursorPos(prev_cursor.x, prev_cursor.y);
+/// Windows routes the wheel to the window under the pointer, not to the
+/// foreground window. So `target` is brought to the front first and must own
+/// the point, and the pointer goes there for the event and back afterward. The
+/// caller gives the foreground back. `None` is a desktop-scope scroll: it goes
+/// to whatever is at the point, and nothing is raised.
+pub fn send_wheel_synthesized(
+    target: Option<u64>,
+    sx: i32,
+    sy: i32,
+    ticks: i32,
+    horizontal: bool,
+) -> Result<()> {
+    if let Some(target) = target {
+        activate_for_pointer(pointer_target(target)?, sx, sy)?;
     }
+    let mut wheel = pointer_event(
+        None,
+        if horizontal {
+            MOUSEEVENTF_HWHEEL
+        } else {
+            MOUSEEVENTF_WHEEL
+        },
+    );
+    wheel.Anonymous.mi.mouseData = wheel_mouse_data(ticks);
 
+    let mut prev_cursor = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut prev_cursor) };
+    let _ = unsafe { SetCursorPos(sx, sy) };
+    let sent = unsafe { SendInput(&[wheel], std::mem::size_of::<INPUT>() as i32) };
+    if sent == 1 {
+        sleep(if target.is_some() {
+            ACTIVE_SETTLE
+        } else {
+            Duration::from_millis(20)
+        });
+    }
+    let _ = unsafe { SetCursorPos(prev_cursor.x, prev_cursor.y) };
+    if sent != 1 {
+        bail!("SendInput did not insert the wheel event");
+    }
     Ok(())
 }
 

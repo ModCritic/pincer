@@ -53,7 +53,7 @@ These need a code change, not a text fix, so they were not touched.
 
 | Where | What | Options |
 | --- | --- | --- |
-| platform-windows `src/tools/impl_.rs:4709`, `:5055` | type_text's `delay_ms` is parsed into `_delay_ms` and never applied; the result text still says "30ms delay" | pass it to `post_type_text_with_delay`, or drop `delay_ms` |
+| platform-windows `src/tools/impl_.rs:4709`, `:5055` | type_text's `delay_ms` is parsed into `_delay_ms` and never applied; the result text still says "30ms delay" | fixed 2026-12-25: added to the gap between characters, default 0 |
 | platform-windows `src/tools/impl_.rs:8836-8846` | set_config's reply reads `agent_cursor.enabled` from the first cursor, not the caller's session (description now says the reply has no `cursor` block) | add the session lookup and `cursor` block |
 | platform-windows `examples/screenshot_parity.rs` | calls the removed `screenshot` tool | delete it or retarget at get_window_state |
 | platform-macos `src/tools/move_cursor.rs:46` | schema advertises `cursor_id`, which the handler ignores (a test pins that) | remove it from the schema |

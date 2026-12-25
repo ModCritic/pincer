@@ -76,6 +76,23 @@ pub(crate) unsafe fn insert_above(mine: HWND, target: HWND) {
     let _ = SetWindowPos(mine, after, 0, 0, 0, 0, keep | SWP_SHOWWINDOW);
 }
 
+/// Whether `hwnd` is above `other` in the window order.
+pub(crate) fn is_above(hwnd: HWND, other: HWND) -> bool {
+    if other.0.is_null() {
+        return false;
+    }
+    let mut above = unsafe { GetWindow(other, GW_HWNDPREV) }.ok();
+    // Another process can reorder windows during the walk; the bound ends it.
+    for _ in 0..10_000 {
+        match above.filter(|it| !it.0.is_null()) {
+            Some(window) if window == hwnd => return true,
+            Some(window) => above = unsafe { GetWindow(window, GW_HWNDPREV) }.ok(),
+            None => return false,
+        }
+    }
+    false
+}
+
 /// `hwnd`'s title, empty when it has none.
 pub(crate) fn window_title(hwnd: HWND) -> String {
     let mut buf = vec![0u16; unsafe { GetWindowTextLengthW(hwnd) } as usize + 1];

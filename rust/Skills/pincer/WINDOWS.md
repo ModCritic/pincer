@@ -32,18 +32,17 @@ strict no-foreground:
 
 | `delivery_mode`          | Behavior on Windows                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `"background"` (DEFAULT) | Never fronts and **never raises/restacks** the target, with the one exception below: macOS-aligned (mirrors CGEvent-to-pid). **Pixel clicks**: a UIA hit-test at the point first (accessibility-channel Invoke, works on UWP / WinUI3 / Win11 packaged apps, no flash); if that misses, coordinate-injected pen/touch, **but only when the target is the _visible_ window at that point**; PostMessage for plain Win32. Chromium windows skip the hit-test: a single left click is posted, other clicks are pen-injected. It returns a structured error (rather than raising or fronting): `background_occluded` when a pen-injected target is **occluded** at the point, `background_uipi_blocked` when a higher-integrity target blocks the injection, and `background_unavailable` when the event kind is known-dropped (for example Chromium keys, text and scroll, any scroll at `x,y`, WPF drags, VCL/LibreOffice accelerators, terminal / WPF text with no `element_token`) or a pen-injected click uses the middle button. **No foreground swap, ever.** The one z-order exception: an element click on an MSAA-only tree (LibreOffice) briefly raises the window and moves the real cursor for a SendInput click, then restores both. A pen-injected click on a window that turns pen input into mouse input (WPF, for example) moves the real cursor to the point and leaves it there; see [Pen injection and the user's cursor](#pen-injection-and-the-users-cursor). |
-| `"foreground"`           | SendInput with brief `SetForegroundWindow(target)` → restore. The explicit, agent-chosen rung where fronting IS allowed: required to reach occluded targets, Chromium keys, text and scroll, VCL accelerators, WPF drag, terminals, and canvas / custom-drawn surfaces with no UIA peer. Implemented for **every** input tool: `type_text` (SendInput Unicode via `send_text_synthesized`) and `scroll` (SendInput wheel via `send_wheel_synthesized`) included. Exceptions: foreground `scroll` does not activate the target (it only moves the real cursor over the point for the wheel event and back); foreground `drag` raises the window without activating it; `hotkey` on a XAML / UWP host uses the UIA accelerator path in either mode; and on ARM64, `type_text` to a `ConsoleWindowClass` window is refused in both modes. The activation and restoration are scoped to that action.                                                                                                                                                                                                                       |
+| `"background"` (DEFAULT) | Never fronts and **never raises/restacks** the target, macOS-aligned (mirrors CGEvent-to-pid). **Pixel clicks**: a UIA hit-test at the point first (accessibility-channel Invoke, works on UWP / WinUI3 / Win11 packaged apps, no flash); if that misses, coordinate-injected pen/touch, **but only when the target is the _visible_ window at that point**; PostMessage for plain Win32. Chromium windows skip the hit-test: a single left click is posted, other clicks are pen-injected. It returns a structured error (rather than raising or fronting): `background_occluded` when a pen-injected target is **occluded** at the point, `background_uipi_blocked` when a higher-integrity target blocks the injection, and `background_unavailable` when the event kind is known-dropped (for example Chromium keys, text and scroll, any scroll at `x,y`, WPF drags, VCL/LibreOffice accelerators, Windows Terminal, mintty and Vim text, WPF text with no `element_token`) or a pen-injected click uses the middle button. **No foreground swap, ever.** An element click on an MSAA-only tree (LibreOffice) is a SendInput click that moves the real cursor there and back; when another window covers the element it returns `background_occluded`. A pen-injected click on a window that turns pen input into mouse input (WPF, for example) moves the real cursor to the point and leaves it there; see [Pen injection and the user's cursor](#pen-injection-and-the-users-cursor). |
+| `"foreground"`           | SendInput with brief `SetForegroundWindow(target)` → restore. The explicit, agent-chosen rung where fronting IS allowed: required to reach occluded targets, Chromium keys, text and scroll, VCL accelerators, WPF drag, Windows Terminal, and canvas / custom-drawn surfaces with no UIA peer. Implemented for **every** input tool: `type_text` (SendInput Unicode via `send_text_synthesized`) and `scroll` (SendInput wheel via `send_wheel_synthesized`) included. Clicks, `drag` and `scroll` at a point also check, once the target is in front, that the point belongs to it or to its own menu, drop-down or dialog; when another window still covers it (an always-on-top one, for example), or the target is minimized or behind its own dialog, they return `foreground_unavailable` and send nothing. A drag also checks, 40 ms after its press, that the target is still in front, and otherwise lets go and returns `foreground_unavailable`. Exceptions: `hotkey` on a XAML / UWP host uses the UIA accelerator path in either mode; and `type_text` to a classic console window (`ConsoleWindowClass`: cmd or PowerShell in conhost) posts its characters in either mode, and does not bring the window to the front for them. The activation and restoration are scoped to that action.                                                                                                                                                                                                                       |
 
-A `background` call never steals focus, and apart from that MSAA element
-click it never raises, restacks, or flashes: no
-z-order raise for occluded targets, no focus-activate for WPF drags, and no
-hidden focus-grab for keystrokes. When strict background delivery can't land,
-the tool returns `background_unavailable` (or `background_occluded` /
-`background_uipi_blocked`) and the agent decides whether to
-escalate to `delivery_mode:"foreground"`, the rung where fronting is
-explicitly opted into. Any other value, including `"auto"`, resolves to
-`"background"`; pass `delivery_mode:"foreground"` where fronting is needed.
+A `background` call never steals focus, and it never raises, restacks, or
+flashes: no z-order raise for occluded targets, no focus-activate for WPF
+drags, and no hidden focus-grab for keystrokes. When strict background delivery
+can't land, the tool returns `background_unavailable` (or `background_occluded`
+/ `background_uipi_blocked`) and the agent decides whether to escalate to
+`delivery_mode:"foreground"`, the rung where fronting is explicitly opted into.
+Any other value, including `"auto"`, resolves to `"background"`; pass
+`delivery_mode:"foreground"` where fronting is needed.
 
 ### Always try `delivery_mode:"background"` first
 
@@ -63,7 +62,7 @@ Calculator on Win11 (Number-pad buttons + operators) consistently
 resolve through `try_invoke_in_window_at_point` and produce
 `"✅ Performed UIA Invoke at (sx,sy) for pid X."` with zero visible
 flash. `delivery_mode:"foreground"` on the same coords also works but
-flashes the Calculator window foreground for ~40 ms: it's the
+brings the Calculator window to the front for at least 220 ms: it's the
 costlier path; only use it for surfaces with no UIA peer.
 
 `background_unavailable` error shape:
@@ -263,8 +262,9 @@ focus-stealing prevention
 rules](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow).
 
 **`launch_app` foreground-restore behaviour (Windows).** In addition to
-`SW_SHOWNOACTIVATE`, a desktop `launch_app` captures `GetForegroundWindow()` before
-the spawn and schedules a post-spawn polling restore (every 100 ms for up
+`SW_SHOWNOACTIVATE`, a desktop `launch_app` notes the foreground window before
+the spawn (or the window an action that just ended still has to give the
+foreground back to) and schedules a post-spawn polling restore (every 100 ms for up
 to 3 s) that flips the foreground back to the prior window once the
 spawned app has actually activated. This mirrors the internal
 focus-steal suppressor of the macOS `launch_app`. For `urls`-only invocations (open these links in the
@@ -317,20 +317,23 @@ Windows-relevant notes:
   overloaded for AUMIDs); macOS takes `bundle_id` / `urls`. `name` is the
   portable fallback. See the AUMID section below.
 
-**Chromium pixel-click foreground polling restore.** A background
-`click({pid, x, y})` on a Chromium target does not swap the foreground:
-a single left click is posted (`WM_LBUTTONDOWN/UP`) and other buttons and
-counts are pen-injected. Only `delivery_mode:"foreground"` uses SendInput
-(`send_click_synthesized_active_mods`), which activates the target and does
-no synchronous restore. A polling guard (the same
-`restore_foreground_polling_best_effort` that `launch_app` uses) then
-restores the previous foreground once, when it sees the target's pid in
-front, and stops watching; it does not wait for a later Chromium
-re-activation (focus().activate() / WebContents::Activate()). The
-guard is gated on `GetWindowThreadProcessId(fg_now) == pid` so user
-Alt-Tabs are respected. The polling guard is asynchronous and best-effort,
-so the tool response is not proof that the previous foreground has already
-been restored.
+**Foreground polling restore.** A background `click({pid, x, y})` on a Chromium
+target does not swap the foreground: a single left click is posted
+(`WM_LBUTTONDOWN/UP`) and other buttons and counts are pen-injected. Foreground
+clicks, drags and scrolls activate the target and do no synchronous restore. A
+polling guard (`restore_foreground_polling_best_effort`, which `launch_app`
+uses too) then gives the foreground back to the previous window: it sees a
+window of the target's pid in front, asks Windows for the change, checks that
+it worked, and tries up to three times. It stops as soon as the previous window
+or another app is in front, so a user who switched away is left alone and a
+later Chromium re-activation (focus().activate() / WebContents::Activate()) is
+not undone. There is no guard when the target was in front before the action.
+The next foreground action on the same app stops a guard that is still running
+and gives the foreground back to the window that guard was for. A background
+click on an MSAA-only tree starts a guard as well, because the app can activate
+itself for it; that one keeps watching for up to 3 s while the previous window
+stays in front. The guard is asynchronous and best-effort, so the tool response
+is not proof that the previous foreground has already been restored.
 
 ## Transport
 
@@ -566,9 +569,8 @@ Properties:
 - **The cursor usually stays put.** A UIA pattern call is an RPC, not
   an input event, so the user's cursor stays where it is. Exceptions: an
   element from an MSAA-only tree (LibreOffice) gets a SendInput click
-  that briefly raises the window and moves the real cursor, then
-  restores both; and a pen-injected fallback click (below) can leave the
-  cursor on the element, see [Pen injection and the user's cursor](#pen-injection-and-the-users-cursor).
+  that moves the real cursor there and back; and a pen-injected fallback
+  click (below) can leave the cursor on the element, see [Pen injection and the user's cursor](#pen-injection-and-the-users-cursor).
 - **No window activates.** UIA Invoke does not foreground the
   target.
 - **Z-order is irrelevant** to a UIA pattern call. Works on backgrounded, occluded,
@@ -610,7 +612,10 @@ each `press_key` escape on the window closes one level, plus one press for the
 menu bar. Verify the command's semantic effect afterward. On Windows it
 activates the target window for the menu walk (unless it is already in front)
 and then gives the previous foreground back, once a classic menu's loop has
-ended; when Windows does not activate the target, the refusal is
+ended. A menu bar that is a window of its own (a WinForms `MenuStrip`) can keep
+the keyboard focus after its item ran; `invoke_menu` then puts it back on the
+control that had it, unless the command moved it or opened a dialog. When
+Windows does not activate the target, the refusal is
 `foreground_unavailable`, and when Windows does not give the foreground back,
 the result says so and names that window. A pattern call that fails on a
 segment it found is `menu_action_failed`.

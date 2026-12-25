@@ -14,20 +14,24 @@ pub mod inject;
 pub mod keyboard;
 pub mod mouse;
 
-pub(crate) use inject::{force_foreground_assisted, force_foreground_attached};
+pub(crate) use inject::{
+    force_foreground_assisted, force_foreground_attached, foreground_to_return_to,
+    give_foreground_back, note_raise, raise_in_window_order, stop_foreground_return_from,
+    try_give_foreground, wait_after_raise, ForegroundReturn,
+};
 pub use inject::{
     inject_click_screen, point_in_window_bounds, point_on_virtual_desktop, window_is_iconic,
     ForegroundLockGuard, NoActivateGuard,
 };
+pub(crate) use keyboard::{focused_child, set_focused_child};
 pub use keyboard::{
-    is_xaml_host_hwnd, post_char, post_key, post_type_text, post_type_text_with_delay,
-    send_key_synthesized, send_key_synthesized_after_focus, send_text_synthesized,
-    send_text_synthesized_after_focus, wait_for_focused_descendant,
+    is_xaml_host_hwnd, post_key, post_type_text, post_type_text_with_delay, send_key_synthesized,
+    send_key_synthesized_after_focus, send_text_synthesized, send_text_synthesized_after_focus,
+    wait_for_focused_descendant,
 };
 pub use mouse::{
     has_chromium_descendant, is_chromium_target_window, post_click, post_click_screen,
-    send_click_synthesized, send_click_synthesized_active_mods, send_click_synthesized_mods,
-    send_wheel_synthesized,
+    send_click_synthesized_active_mods, send_click_synthesized_background, send_wheel_synthesized,
 };
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};

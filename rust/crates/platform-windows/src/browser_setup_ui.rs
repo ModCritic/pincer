@@ -306,10 +306,9 @@ fn confirm_setup_navigation(
     focused_setup_address_field: &mut bool,
 ) -> Result<(), BrowserRefusal> {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
     let target = HWND(hwnd as *mut _);
-    let prior = unsafe { GetForegroundWindow() };
+    let prior = HWND(crate::input::foreground_to_return_to(hwnd) as *mut _);
     let navigation = (|| {
         let (fronted, injected) = force_setup_foreground(target);
         *injected_global_input |= injected;
@@ -353,7 +352,7 @@ fn confirm_setup_navigation(
         })
     })();
 
-    let restored = if prior.0.is_null() || prior == target {
+    let restored = if prior.0.is_null() {
         true
     } else {
         let (restored, injected) = force_setup_foreground(prior);

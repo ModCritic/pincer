@@ -122,6 +122,19 @@ fn is_menu_control(control_type: &str) -> bool {
     matches!(control_type, "Menu" | "MenuBar" | "MenuItem")
 }
 
+/// Whether UI Automation calls the window `hwnd` itself a menu or a menu bar.
+pub(crate) fn is_menu_window(hwnd: u64) -> bool {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let automation: windows::core::Result<IUIAutomation> =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER);
+        automation
+            .and_then(|it| it.ElementFromHandle(windows::Win32::Foundation::HWND(hwnd as *mut _)))
+            .and_then(|element| element.CurrentControlType())
+            .is_ok_and(|kind| is_menu_control(&control_type_name(kind.0)))
+    }
+}
+
 /// A Windows menu label as a path segment compares with it: the text before
 /// any tab, as [`pincer_core::menu_label::menu_label_key`] reads it. UIA's
 /// Win32 proxy names a classic menu entry with its shortcut after a tab

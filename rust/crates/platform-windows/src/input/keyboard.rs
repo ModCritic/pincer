@@ -21,16 +21,16 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
-    VIRTUAL_KEY,
+    MapVirtualKeyW, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
+    KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetClassNameW, GetGUIThreadInfo, GetParent, GetWindowThreadProcessId,
-    IsChild, PostMessageW, GUITHREADINFO, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    EnumChildWindows, GetAncestor, GetClassNameW, GetGUIThreadInfo, GetParent,
+    GetWindowThreadProcessId, IsChild, PostMessageW, GA_ROOT, GUITHREADINFO, WM_CHAR, WM_KEYDOWN,
+    WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
 use crate::win32::{foreground_matches_target_or_owned_window, windows::ForegroundTarget};
 
@@ -239,6 +239,24 @@ fn focused_descendant(parent: HWND) -> Option<HWND> {
     best.map(|(_, focused)| focused)
 }
 
+/// The child window of `hwnd` that has the keyboard focus inside it.
+pub(crate) fn focused_child(hwnd: HWND) -> Option<HWND> {
+    focused_descendant(hwnd)
+}
+
+/// Give the keyboard focus inside its window to the child window `child`, and
+/// say whether it has it. Its top-level window must be in front already:
+/// `SetFocus` activates it.
+pub(crate) fn set_focused_child(child: HWND) -> bool {
+    let root = unsafe { GetAncestor(child, GA_ROOT) };
+    {
+        // SetFocus works only on windows of the calling thread's input queue.
+        let _attachment = InputQueueAttachment::attach(child);
+        let _ = unsafe { SetFocus(child) };
+    }
+    focused_descendant(root) == Some(child)
+}
+
 /// Wait for an element-focused embedded renderer to expose its child HWND.
 /// UIA SetFocus can complete before WebView2 updates GUITHREADINFO; polling the
 /// observable focus target avoids posting the key to the native frame in that
@@ -255,22 +273,6 @@ pub fn wait_for_focused_descendant(hwnd: u64, timeout: Duration) -> Option<u64> 
         }
         sleep(Duration::from_millis(10));
     }
-}
-
-/// Post a Unicode character as WM_CHAR.
-pub fn post_char(hwnd: u64, ch: char) -> Result<()> {
-    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
-        anyhow::bail!(msg);
-    }
-    // Retarget to the focused child if any — top-level WindowProcs typically
-    // don't forward WM_CHAR to embedded editor children (Scintilla, RichEdit).
-    let h_parent = HWND(hwnd as *mut _);
-    let h = focused_descendant(h_parent).unwrap_or(h_parent);
-    let code = ch as u32 as usize;
-    unsafe {
-        PostMessageW(h, WM_CHAR, WPARAM(code), LPARAM(1))?;
-    }
-    Ok(())
 }
 
 /// Post `\n` (or `\r`, or `\r\n`) as a real Enter keystroke pair —
@@ -356,9 +358,11 @@ pub fn post_type_text_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> R
             }
             _ => {
                 prev_was_cr = false;
-                let code = ch as u32 as usize;
-                unsafe {
-                    PostMessageW(h, WM_CHAR, WPARAM(code), LPARAM(1))?;
+                // WM_CHAR carries one UTF-16 unit; an emoji takes two.
+                for unit in ch.encode_utf16(&mut [0; 2]) {
+                    unsafe {
+                        PostMessageW(h, WM_CHAR, WPARAM(usize::from(*unit)), LPARAM(1))?;
+                    }
                 }
                 sleep(Duration::from_millis(KEY_DELAY_MS + inter_char_ms));
             }
@@ -632,6 +636,13 @@ fn wait_for_exact_foreground(target: HWND, timeout: Duration) -> bool {
     }
 }
 
+/// How long the target stays in front after its keys when Pincer cannot ask
+/// its thread whether it has read them. A key to a classic console was lost 8
+/// of 8 times when the console came to the front and left it without a pause,
+/// and 0 of 8 times from 10 ms on (cmd and PowerShell on GitHub's Windows
+/// Server 2025 and Windows 11 ARM64 machines, 2026-12-25).
+const UNATTACHED_READ: Duration = Duration::from_millis(40);
+
 /// Run one system-queue input transaction while `target`, or a live visible
 /// same-process window whose owner chain reaches `target`, is foreground.
 /// Foreground and optional child focus are checked against
@@ -644,12 +655,13 @@ fn with_confirmed_foreground<T>(
     focus: impl FnOnce() -> Result<()>,
     body: impl FnOnce(Option<&InputQueueAttachment>, ForegroundTarget) -> Result<T>,
 ) -> Result<T> {
-    let previous = unsafe { GetForegroundWindow() };
+    let previous = HWND(crate::input::foreground_to_return_to(target.0 as usize as u64) as *mut _);
+    let target_pid = crate::win32::window_owner_pid(target.0 as usize as u64).unwrap_or_default();
     let _ = unsafe { crate::input::force_foreground_assisted(target) };
     if !wait_for_exact_foreground(target, Duration::from_millis(500)) {
         let actual = unsafe { GetForegroundWindow() };
-        if !previous.0.is_null() && previous != target {
-            let _ = unsafe { SetForegroundWindow(previous) };
+        if !previous.0.is_null() {
+            crate::input::give_foreground_back(previous, target_pid);
         }
         bail!(
             "foreground_unavailable: Windows did not confirm exact target HWND {:?} for {operation} \
@@ -663,8 +675,8 @@ fn with_confirmed_foreground<T>(
 
     let Some(foreground_target) = crate::win32::capture_foreground_target(target.0 as usize as u64)
     else {
-        if !previous.0.is_null() && previous != target {
-            let _ = unsafe { SetForegroundWindow(previous) };
+        if !previous.0.is_null() {
+            crate::input::give_foreground_back(previous, target_pid);
         }
         bail!(
             "foreground_unavailable: exact target HWND {:?} disappeared before {operation}; \
@@ -701,7 +713,11 @@ fn with_confirmed_foreground<T>(
         }
         // Attach before inserting anything: attaching resets the shared key
         // state, which must not race with modifiers the body is about to send.
-        attachment = InputQueueAttachment::attach(actual);
+        // A classic console's keys are read by another thread than the one
+        // Windows names for it, so there the wait below is a fixed one.
+        if !crate::terminal::is_classic_console(actual.0 as usize as u64) {
+            attachment = InputQueueAttachment::attach(actual);
+        }
         body(attachment.as_ref(), foreground_target)
     })();
 
@@ -711,12 +727,12 @@ fn with_confirmed_foreground<T>(
         (Ok(_), Some(attachment)) => {
             attachment.wait_for_drain(Duration::from_secs(2));
         }
-        (Ok(_), None) => sleep(Duration::from_millis(40)),
+        (Ok(_), None) => sleep(UNATTACHED_READ),
         _ => {}
     }
     drop(attachment);
-    if !previous.0.is_null() && previous != target {
-        let _ = unsafe { SetForegroundWindow(previous) };
+    if !previous.0.is_null() {
+        crate::input::give_foreground_back(previous, target_pid);
     }
     result
 }

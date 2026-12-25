@@ -6,9 +6,9 @@
 //! Why this exists: the PostMessage path (`mouse::post_click`) is invisible and
 //! never raises, but Chromium/Electron/GTK/WPF content silently ignore posted
 //! synthetic `WM_*BUTTON` messages — their input arrives through the *system
-//! input queue*, not the per-window message queue. The historical fallback for
-//! those was `send_click_synthesized` (SendInput + a `SetForegroundWindow`
-//! swap), which is exactly the visible "flash" we want to eliminate.
+//! input queue*, not the per-window message queue. The other way to reach them is
+//! a foreground click (SendInput after bringing the window to the front), which
+//! the user sees as a flash.
 //!
 //! Touch injection routes by coordinate through the system input queue (so
 //! Chromium et al. accept it; the OS promotes it to `WM_*BUTTON` for legacy
@@ -28,13 +28,14 @@
 //! held for right) and drags (touch for left, barrel pen for right). Middle has
 //! no pen or touch mapping, so those calls return an error.
 
+use crate::foreground_return::{ForegroundReturns, Ticket};
 use anyhow::{bail, Result};
 use core::ffi::c_void;
 use std::sync::Mutex;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HANDLE, HWND, POINT, RECT};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::{
     CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
@@ -48,10 +49,10 @@ use windows::Win32::UI::Input::Pointer::{
     POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
-    IsWindow, LockSetForegroundWindow, SetCursorPos, SetForegroundWindow, SetWindowLongPtrW,
-    WindowFromPoint, GA_ROOT, GWL_EXSTYLE, LSFW_LOCK, LSFW_UNLOCK, PT_PEN, PT_TOUCH,
-    WS_EX_NOACTIVATE,
+    BringWindowToTop, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
+    GetWindowThreadProcessId, IsWindow, LockSetForegroundWindow, SendMessageTimeoutW, SetCursorPos,
+    SetForegroundWindow, SetWindowLongPtrW, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, LSFW_LOCK,
+    LSFW_UNLOCK, PT_PEN, PT_TOUCH, SMTO_ABORTIFHUNG, WM_NULL, WS_EX_NOACTIVATE,
 };
 
 #[derive(Default)]
@@ -130,13 +131,184 @@ pub(crate) unsafe fn force_foreground_attached(target: HWND) -> bool {
     if attached {
         let _ = AttachThreadInput(my_tid, cur_tid, false);
     }
+    note_raise();
     GetForegroundWindow() == target
+}
+
+/// When Pincer last changed which window is in front.
+static LAST_RAISE: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub(crate) fn note_raise() {
+    *LAST_RAISE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+}
+
+/// Sleep until `wait` has passed since Pincer last changed which window is in
+/// front, whichever call did it.
+pub(crate) fn wait_after_raise(wait: Duration) {
+    let last = *LAST_RAISE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(rest) = last.and_then(|at| wait.checked_sub(at.elapsed())) {
+        sleep(rest);
+    }
+}
+
+/// Whether the thread of `window` handles messages. Attaching to the input
+/// queue of one that does not could block Pincer for as long.
+fn answers(window: HWND) -> bool {
+    let answered = unsafe {
+        SendMessageTimeoutW(
+            window,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            100,
+            None,
+        )
+    };
+    answered.0 != 0
+}
+
+/// Move `target` above the other normal windows without changing which window
+/// has the foreground. For a target that has the foreground but is covered:
+/// activating it again changes nothing.
+pub(crate) fn raise_in_window_order(target: HWND) {
+    let my_tid = unsafe { GetCurrentThreadId() };
+    let target_tid = unsafe { GetWindowThreadProcessId(target, None) };
+    let attached = target_tid != 0
+        && target_tid != my_tid
+        && answers(target)
+        && unsafe { AttachThreadInput(my_tid, target_tid, true) }.as_bool();
+    let _ = unsafe { BringWindowToTop(target) };
+    if attached {
+        let _ = unsafe { AttachThreadInput(my_tid, target_tid, false) };
+    }
+    note_raise();
+}
+
+static FOREGROUND_RETURNS: Mutex<ForegroundReturns> = Mutex::new(ForegroundReturns::new());
+
+fn foreground_returns() -> std::sync::MutexGuard<'static, ForegroundReturns> {
+    FOREGROUND_RETURNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The window that has to get the foreground back after a foreground action on
+/// `target` (0 for a launch, whose window does not exist yet), or 0 for none.
+/// That is the window in front, unless an earlier action put that one there
+/// and is still giving the foreground back. When it is `target` itself, there
+/// is nothing to give back, and a return would only take the foreground from a
+/// dialog the action opened. Call it before [`force_foreground_assisted`],
+/// which ends the earlier return.
+pub(crate) fn foreground_to_return_to(target: u64) -> usize {
+    // While the foreground moves, no window has it for some milliseconds (up
+    // to 10 on GitHub's Windows Server 2025 and Windows 11 ARM64 machines,
+    // 2026-12-25). An earlier action may be giving it back right now.
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while unsafe { GetForegroundWindow() }.0.is_null() && Instant::now() < deadline {
+        sleep(Duration::from_millis(2));
+    }
+    let front = unsafe { GetForegroundWindow() }.0 as usize;
+    let front_pid = crate::win32::window_owner_pid(front as u64).unwrap_or_default();
+    let owed = foreground_returns().owed(front, front_pid);
+    let prior = if unsafe { IsWindow(HWND(owed as *mut _)) }.as_bool() {
+        owed
+    } else {
+        front
+    };
+    if prior as u64 == target {
+        0
+    } else {
+        prior
+    }
+}
+
+/// Ask Windows once to give the foreground to `prior`. With `attach` the
+/// request borrows the right to do so from the thread that has the foreground,
+/// if that thread answers.
+pub(crate) fn try_give_foreground(prior: HWND, attach: bool) {
+    if attach && answers(unsafe { GetForegroundWindow() }) {
+        unsafe { force_foreground_attached(prior) };
+    } else {
+        let _ = unsafe { SetForegroundWindow(prior) };
+        note_raise();
+    }
+}
+
+/// Give the foreground back to `prior` right away after an action on a window
+/// of `from_pid`, and return whether it has it. `SetForegroundWindow` alone
+/// left the target in front after 1 of 3 typing calls on GitHub's Windows 11
+/// ARM64 machine (2026-12-25), so this checks and tries again. It does nothing
+/// while another app has the foreground: the user went there, or the action
+/// opened it.
+pub(crate) fn give_foreground_back(prior: HWND, from_pid: u32) -> bool {
+    let settled = || {
+        let front = unsafe { GetForegroundWindow() };
+        if front == prior {
+            return Some(true);
+        }
+        crate::win32::window_owner_pid(front.0 as usize as u64)
+            .filter(|pid| *pid != from_pid)
+            .map(|_| false)
+    };
+    for attempt in 0..3 {
+        if let Some(has_it) = settled() {
+            return has_it;
+        }
+        try_give_foreground(prior, attempt > 0);
+        let deadline = Instant::now() + Duration::from_millis(60);
+        while Instant::now() < deadline {
+            if let Some(has_it) = settled() {
+                return has_it;
+            }
+            sleep(Duration::from_millis(5));
+        }
+    }
+    false
+}
+
+/// End the returns that would take the foreground from `target`'s process.
+/// One that is acting right now finishes its step first.
+pub(crate) fn stop_foreground_return_from(target: HWND) {
+    let pid = crate::win32::window_owner_pid(target.0 as usize as u64).unwrap_or_default();
+    foreground_returns().activate(pid);
+}
+
+/// A foreground return that a later foreground action can stop.
+pub(crate) struct ForegroundReturn(Ticket);
+
+impl ForegroundReturn {
+    /// Start giving the foreground back to `prior` when `from_pid` has it.
+    pub(crate) fn begin(prior: usize, from_pid: u32) -> Self {
+        Self(foreground_returns().begin(prior, from_pid))
+    }
+
+    /// Run `step`, or return `None` when a later action took over. That action
+    /// waits for a step that is already running, so a step never undoes an
+    /// activation newer than its check.
+    pub(crate) fn step<T>(&self, step: impl FnOnce() -> T) -> Option<T> {
+        let returns = foreground_returns();
+        returns.is_running(self.0).then(step)
+    }
+}
+
+impl Drop for ForegroundReturn {
+    fn drop(&mut self) {
+        foreground_returns().finish(self.0);
+    }
 }
 
 /// Retry an explicit visible foreground transition after a reserved no-name
 /// key grants this process the most-recent-input token. The key has no
-/// application meaning; the retry count keeps the transition bounded.
+/// application meaning; the retry count keeps the transition bounded. An
+/// earlier action's return from the same app stops first, or it would undo
+/// this.
 pub(crate) unsafe fn force_foreground_assisted(target: HWND) -> (bool, bool) {
+    stop_foreground_return_from(target);
     if unsafe { force_foreground_attached(target) } {
         return (true, false);
     }
@@ -390,7 +562,7 @@ pub fn inject_click_screen(
 /// rather than an occluder. Used to enforce the macOS-aligned rule that a
 /// `background` actuation never raises: when this is false the injection bails
 /// and the tool returns `background_unavailable` (escalate to foreground).
-unsafe fn target_visible_at_point(target: HWND, sx: i32, sy: i32) -> bool {
+pub(crate) unsafe fn target_visible_at_point(target: HWND, sx: i32, sy: i32) -> bool {
     let top = WindowFromPoint(POINT { x: sx, y: sy });
     if top.0.is_null() {
         return false;

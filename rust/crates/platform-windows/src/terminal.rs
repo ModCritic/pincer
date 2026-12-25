@@ -1,23 +1,23 @@
 //! Terminal-emulator detection for the Windows `type_text` path.
 //!
-//! Terminal emulators (Windows Terminal, mintty / Git-Bash, Vim, NeoVim,
-//! legacy `cmd.exe`) consume keyboard input through console / conpty
+//! Terminal emulators (Windows Terminal, mintty / Git-Bash, Vim, NeoVim)
+//! consume keyboard input through console / conpty
 //! channels, not through the GUI's WM_CHAR queue. PostMessage(WM_CHAR)
 //! against those hosts is silently dropped — the user reports
 //! "type was acknowledged but nothing appeared". We detect the target
 //! by window class name; in background, type_text to a terminal returns
 //! `background_unavailable` (escalate to `delivery_mode:"foreground"`,
-//! which delivers via SendInput Unicode) rather than fronting it. Native
-//! ConsoleHost on ARM64 is the exception: it can accept those Unicode events
-//! without delivering them, so both modes return a hard refusal.
+//! which delivers via SendInput Unicode) rather than fronting it. The classic
+//! console window (`ConsoleWindowClass`) is the opposite case, see
+//! [`TypeTextPolicy::Posted`].
 //!
 //! Adding a new terminal: append a class-name prefix to
 //! [`TERMINAL_CLASS_PREFIXES`] and a coverage entry in the tests.
 
 /// Window class names (or class-name prefixes) of Windows terminal
 /// hosts. PostMessage(WM_CHAR) is unreliable against any class on
-/// this list; the `type_text` tool falls back to SendInput Unicode
-/// key events when the target HWND matches.
+/// this list except `ConsoleWindowClass`; `type_text` asks for the
+/// foreground, where it sends SendInput Unicode key events.
 ///
 /// - `CASCADIA_HOSTING_WINDOW_CLASS`: Windows Terminal (wt.exe) /
 ///   modern conhost.
@@ -43,7 +43,22 @@ pub const TERMINAL_CLASS_PREFIXES: &[&str] = &[
 pub(crate) enum TypeTextPolicy {
     Supported,
     ForegroundRequired,
-    Unsupported,
+    /// The classic console window takes posted `WM_CHAR`, in front or not.
+    /// SendInput Unicode works in cmd but not in PowerShell, whose line editor
+    /// (PSReadLine) ignores the `VK_PACKET` key those events carry. Measured on GitHub's Windows
+    /// Server 2025 (x64) and Windows 11 ARM64 machines, 2026-12-25: a
+    /// 160-character line with accents arrived whole in cmd and in Windows
+    /// PowerShell when posted, 3 of 3 times each, and SendInput Unicode never
+    /// reached PowerShell's prompt.
+    Posted,
+}
+
+/// Whether `hwnd` is a classic console window. Windows gives the shell's
+/// process and thread as its owner, but conhost runs the window and reads its
+/// input.
+#[cfg(target_os = "windows")]
+pub(crate) fn is_classic_console(hwnd: u64) -> bool {
+    crate::input::delivery::read_class_name(hwnd).starts_with("ConsoleWindowClass")
 }
 
 /// Returns `true` when `class_name` (typically the result of
@@ -58,19 +73,9 @@ pub fn class_matches_terminal(class_name: &str) -> bool {
 }
 
 /// Decide the terminal route before invoking either PostMessage or SendInput.
-///
-/// `ConsoleWindowClass` is native ConsoleHost. On Windows 11 ARM64 its input
-/// queue can report every `KEYEVENTF_UNICODE` packet as accepted while the
-/// prompt remains unchanged. Since the driver has no independent delivery
-/// oracle for that surface, foreground delivery must refuse instead of
-/// returning a false success.
-pub(crate) fn type_text_policy_for_class(
-    class_name: &str,
-    foreground: bool,
-    windows_arm64: bool,
-) -> TypeTextPolicy {
-    if windows_arm64 && class_name.starts_with("ConsoleWindowClass") {
-        TypeTextPolicy::Unsupported
+pub(crate) fn type_text_policy_for_class(class_name: &str, foreground: bool) -> TypeTextPolicy {
+    if class_name.starts_with("ConsoleWindowClass") {
+        TypeTextPolicy::Posted
     } else if class_matches_terminal(class_name) && !foreground {
         TypeTextPolicy::ForegroundRequired
     } else {
@@ -85,63 +90,12 @@ pub(crate) fn type_text_policy(hwnd: u64, foreground: bool) -> TypeTextPolicy {
         return TypeTextPolicy::Supported;
     }
     let class = crate::input::delivery::read_class_name(hwnd);
-    type_text_policy_for_class(&class, foreground, cfg!(target_arch = "aarch64"))
+    type_text_policy_for_class(&class, foreground)
 }
 
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn type_text_policy(_hwnd: u64, _foreground: bool) -> TypeTextPolicy {
     TypeTextPolicy::Supported
-}
-
-/// Hard refusal for native ConsoleHost, whose Unicode SendInput acceptance is
-/// not evidence that the prompt received the requested text.
-#[cfg(target_os = "windows")]
-pub(crate) fn native_consolehost_type_text_error(hwnd: u64) -> pincer_core::protocol::ToolResult {
-    let class = crate::input::delivery::read_class_name(hwnd);
-    native_consolehost_type_text_error_for_class(class)
-}
-
-#[cfg(any(test, target_os = "windows"))]
-fn native_consolehost_type_text_error_for_class(
-    class: String,
-) -> pincer_core::protocol::ToolResult {
-    let suggestion = "Use a process or PTY execution channel for console setup, \
-                      or launch a terminal host with a verifiable text-input route.";
-    pincer_core::protocol::ToolResult::error(format!(
-        "type_text is unavailable for native ConsoleHost window class '{class}': \
-         Windows can accept synthesized Unicode input without delivering it to \
-         the prompt, so Pincer refuses rather than reporting a false success. \
-         {suggestion}"
-    ))
-    .with_structured(serde_json::json!({
-        "code": "input_delivery_unavailable",
-        "target_class": class,
-        "event_kind": "text_input",
-        "effect": "refused",
-        "retryable": false,
-        "alternative_route": "process_or_pty",
-        "suggestion": suggestion,
-    }))
-}
-
-/// Returns `true` if the HWND at `hwnd` belongs to a known terminal
-/// host. Uses the existing `input::delivery::read_class_name` helper
-/// (cheap: one `GetClassNameW` call into a 256-WCHAR buffer).
-#[cfg(target_os = "windows")]
-pub fn is_terminal_hwnd(hwnd: u64) -> bool {
-    if hwnd == 0 {
-        return false;
-    }
-    let class = crate::input::delivery::read_class_name(hwnd);
-    class_matches_terminal(&class)
-}
-
-/// Non-Windows build: there are no HWNDs, so the detector is a
-/// constant `false`. Lets cross-target unit tests for
-/// [`class_matches_terminal`] live in the same module.
-#[cfg(not(target_os = "windows"))]
-pub fn is_terminal_hwnd(_hwnd: u64) -> bool {
-    false
 }
 
 #[cfg(test)]
@@ -188,42 +142,27 @@ mod tests {
     }
 
     #[test]
-    fn native_consolehost_refuses_both_delivery_modes() {
-        assert_eq!(
-            type_text_policy_for_class("ConsoleWindowClass", false, true),
-            TypeTextPolicy::Unsupported
-        );
-        assert_eq!(
-            type_text_policy_for_class("ConsoleWindowClass", true, true),
-            TypeTextPolicy::Unsupported
-        );
-        assert_eq!(
-            type_text_policy_for_class("ConsoleWindowClass", true, false),
-            TypeTextPolicy::Supported
-        );
-
-        let refusal =
-            native_consolehost_type_text_error_for_class("ConsoleWindowClass".to_string());
-        assert_eq!(refusal.is_error, Some(true));
-        let structured = refusal.structured_content.expect("structured refusal");
-        assert_eq!(structured["code"], "input_delivery_unavailable");
-        assert_eq!(structured["effect"], "refused");
-        assert_eq!(structured["retryable"], false);
-        assert_eq!(structured["alternative_route"], "process_or_pty");
+    fn the_classic_console_gets_posted_text_in_both_delivery_modes() {
+        for foreground in [false, true] {
+            assert_eq!(
+                type_text_policy_for_class("ConsoleWindowClass", foreground),
+                TypeTextPolicy::Posted
+            );
+        }
     }
 
     #[test]
     fn other_terminals_still_allow_foreground_delivery() {
         assert_eq!(
-            type_text_policy_for_class("CASCADIA_HOSTING_WINDOW_CLASS", false, true),
+            type_text_policy_for_class("CASCADIA_HOSTING_WINDOW_CLASS", false),
             TypeTextPolicy::ForegroundRequired
         );
         assert_eq!(
-            type_text_policy_for_class("CASCADIA_HOSTING_WINDOW_CLASS", true, true),
+            type_text_policy_for_class("CASCADIA_HOSTING_WINDOW_CLASS", true),
             TypeTextPolicy::Supported
         );
         assert_eq!(
-            type_text_policy_for_class("Notepad", false, true),
+            type_text_policy_for_class("Notepad", false),
             TypeTextPolicy::Supported
         );
     }

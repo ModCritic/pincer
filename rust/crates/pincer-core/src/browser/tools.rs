@@ -145,20 +145,32 @@ fn schema_ref() -> Value {
     })
 }
 
+/// The session a protected-resource check is for, as the caller names it and
+/// as the runtime stores it. A call without a `session` label belongs to the
+/// connection's default session, whose private key dispatch puts in
+/// `_session_id` for these checks.
+fn attested_session(args: &Value) -> Option<(&str, String)> {
+    let named = |key| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .filter(|session| !session.is_empty())
+    };
+    if let Some(session) = named("session") {
+        let runtime_session = crate::tool::current_dispatch_authorization_context()
+            .map(|context| context.runtime_session_key(session))
+            .unwrap_or_else(|| session.to_owned());
+        return Some((session, runtime_session));
+    }
+    named("_session_id").map(|session| (session, session.to_owned()))
+}
+
 pub(crate) fn browser_resource_ownership(
     engine: &BrowserEngine,
     args: &Value,
 ) -> ProtectedResourceOwnership {
-    let Some(session) = args
-        .get("session")
-        .and_then(Value::as_str)
-        .filter(|session| !session.is_empty())
-    else {
+    let Some((session, runtime_session)) = attested_session(args) else {
         return ProtectedResourceOwnership::UserOwned;
     };
-    let runtime_session = crate::tool::current_dispatch_authorization_context()
-        .map(|context| context.runtime_session_key(session))
-        .unwrap_or_else(|| session.to_owned());
     let pid = args.get("pid").and_then(Value::as_i64).or_else(|| {
         args.get("target_id")
             .and_then(Value::as_str)
@@ -180,11 +192,8 @@ pub(crate) async fn browser_protected_resource_scope(
     args: &Value,
     tool_name: &str,
 ) -> Result<Option<Value>, String> {
-    let session = args
-        .get("session")
-        .and_then(Value::as_str)
-        .filter(|session| !session.is_empty())
-        .ok_or_else(|| "the browser operation requires an explicit session".to_owned())?;
+    let (_, runtime_session) = attested_session(args)
+        .ok_or_else(|| "the browser operation requires a session".to_owned())?;
     let target_id = args
         .get("target_id")
         .and_then(Value::as_str)
@@ -195,9 +204,6 @@ pub(crate) async fn browser_protected_resource_scope(
         .and_then(Value::as_str)
         .filter(|tab| !tab.is_empty())
         .ok_or_else(|| "the browser operation requires an exact tab_id".to_owned())?;
-    let runtime_session = crate::tool::current_dispatch_authorization_context()
-        .map(|context| context.runtime_session_key(session))
-        .unwrap_or_else(|| session.to_owned());
     let (validated, live_origin) = engine
         .attest_protected_tab(&runtime_session, target_id, tab_id)
         .await

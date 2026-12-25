@@ -382,6 +382,7 @@ use pincer_core::{
 use serde_json::{json, Value};
 use std::sync::{Arc, RwLock};
 
+use crate::foreground_return::{next_step, Front, ReturnAfter, ReturnStep};
 use crate::uia::Snapshots;
 use cursor_overlay::CursorRegistry;
 use windows::core::Interface as _;
@@ -1994,156 +1995,169 @@ fn should_restore_foreground_after_launch(shape: LaunchTargetShape) -> bool {
     has_app_identifier
 }
 
-/// Async polling restore of the prior foreground window, used by
-/// `LaunchAppTool` to mirror the macOS launch focus-steal suppressor
-/// (`focus_steal::FocusStealPreventer`) for the legacy
-/// `ShellExecuteExW` launch path. The UWP/AUMID branch has its own
-/// synchronous restoration in `launch_uwp::restore_foreground_best_effort`
-/// and is NOT routed through here.
+/// Give the foreground back to the window that had it before a launch or a
+/// foreground action, without blocking the tool's answer.
 ///
-/// Approach:
-/// 1. Try a short `WaitForInputIdle` on the spawned pid (if the handle
-///    is openable) — this gets us past the worst of the new app's
-///    window-creation window before we start sampling foreground state.
-/// 2. Poll every 100ms for up to ~3s; when `GetForegroundWindow()` is no
-///    longer the prior foreground (i.e. the spawned app actually grabbed
-///    focus), call `SetForegroundWindow(prior)`. We avoid restoring
-///    eagerly so we don't race the new app's own activation and lose.
+/// `LaunchAppTool` uses it for the `ShellExecuteExW` path, as macOS does with
+/// `focus_steal::FocusStealPreventer`; the packaged-app path has its own
+/// synchronous restore in `launch_uwp::restore_foreground_best_effort`.
+/// Foreground clicks, drags and scrolls end with it too, with their target's
+/// pid as `spawned_pid`.
 ///
-/// `SetForegroundWindow` from non-UIAccess processes is restricted by
-/// Windows' foreground-lock; the call may silently fail. We log the
-/// failure at trace level and proceed — no error is surfaced, the launch
-/// itself already succeeded.
+/// It looks every 100 ms for up to 3 s who has the foreground, and asks for
+/// the change once a window of `spawned_pid` has it (`next_step` has the
+/// rules). Windows can refuse without an error, so it looks again 20 ms later
+/// and tries up to three times. Failing is only logged: the launch or the
+/// action itself is done.
 ///
-/// Note: `prior_foreground_addr` is the raw HWND value as `usize` (rather
-/// than `HWND` directly) because `HWND` wraps `*mut c_void` which is
-/// `!Send` and would prevent this future from being scheduled on the
-/// multi-threaded tokio runtime.
-async fn restore_foreground_polling_best_effort(prior_foreground_addr: usize, spawned_pid: u32) {
-    use windows::Win32::Foundation::{CloseHandle, HWND};
+/// The next activation of a window of `spawned_pid` stops it (see
+/// `foreground_return`), so it cannot undo that one.
+///
+/// `prior_foreground_addr` is the window handle as `usize`, because `HWND` is
+/// not `Send`.
+fn restore_foreground_polling_best_effort(
+    prior_foreground_addr: usize,
+    spawned_pid: u32,
+    after: ReturnAfter,
+) -> impl std::future::Future<Output = ()> + Send {
+    // Before the first poll of the future: an activation after this call must
+    // stop it even when the future has not run yet.
+    //
+    // Without a prior window there is nothing to restore. Without a captured
+    // spawned pid there is no ownership signal: any foreground change during
+    // the 3 s window might be the user legitimately Alt-Tabbing, and we
+    // shouldn't yank focus back. That is the launcher-stub fallback case
+    // (rare for fresh launches).
+    let foreground_return = (prior_foreground_addr != 0 && spawned_pid != 0)
+        .then(|| crate::input::ForegroundReturn::begin(prior_foreground_addr, spawned_pid));
+    async move {
+        match foreground_return {
+            Some(it) => poll_foreground_return(it, prior_foreground_addr, spawned_pid, after).await,
+            None => tracing::trace!(
+                target: "launch_app.focus_restore",
+                "no prior foreground HWND or no spawned pid — nothing to restore"
+            ),
+        }
+    }
+}
+
+/// Run a foreground action on `hwnd`, a window of `pid`, on a blocking thread.
+/// Then start giving the foreground back to the window that had it before.
+async fn run_with_foreground_return<T: Send + 'static>(
+    hwnd: u64,
+    pid: u32,
+    after: ReturnAfter,
+    action: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let (prior, result) = tokio::task::spawn_blocking(move || {
+        let prior = crate::input::foreground_to_return_to(hwnd);
+        (prior, action())
+    })
+    .await?;
+    tokio::spawn(restore_foreground_polling_best_effort(prior, pid, after));
+    Ok(result)
+}
+
+async fn poll_foreground_return(
+    foreground_return: crate::input::ForegroundReturn,
+    prior_foreground_addr: usize,
+    spawned_pid: u32,
+    after: ReturnAfter,
+) {
+    if after == ReturnAfter::Launch {
+        wait_for_first_input_idle(spawned_pid).await;
+    }
+
+    // Each look runs on a blocking thread: it holds the lock that a new
+    // foreground action waits for, and Windows may take a moment to answer.
+    let foreground_return = std::sync::Arc::new(foreground_return);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut attempts = 0;
+    while std::time::Instant::now() < deadline {
+        let step = tokio::task::spawn_blocking({
+            let foreground_return = foreground_return.clone();
+            move || {
+                foreground_return.step(|| {
+                    look_at_foreground_return(prior_foreground_addr, spawned_pid, after, attempts)
+                })
+            }
+        })
+        .await;
+        let pause = match step {
+            Ok(Some(ReturnStep::Watch)) => 100,
+            Ok(Some(ReturnStep::Try)) => {
+                attempts += 1;
+                20
+            }
+            // Finished, or a later activation took over.
+            Ok(Some(ReturnStep::Done) | None) | Err(_) => return,
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+    }
+}
+
+/// One look of a foreground return: see who has the foreground and, when it is
+/// the app it has to come back from, ask Windows for the change.
+fn look_at_foreground_return(
+    prior_foreground_addr: usize,
+    spawned_pid: u32,
+    after: ReturnAfter,
+    attempts: u32,
+) -> ReturnStep {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow};
+    let prior = HWND(prior_foreground_addr as *mut _);
+    let front_window = unsafe { GetForegroundWindow() };
+    let front = match crate::win32::window_owner_pid(front_window.0 as usize as u64) {
+        _ if front_window == prior => Front::Prior,
+        None => Front::Nobody,
+        Some(pid) if pid == spawned_pid => Front::Target,
+        Some(_) => Front::Other,
+    };
+    let step = next_step(after, attempts, front);
+    if front == Front::Target && step == ReturnStep::Done {
+        tracing::debug!(
+            target: "launch_app.focus_restore",
+            "pid {spawned_pid} keeps the foreground after {attempts} attempts to give it back to \
+             HWND 0x{prior_foreground_addr:x}"
+        );
+    }
+    if step == ReturnStep::Try {
+        if !unsafe { IsWindow(prior) }.as_bool() {
+            return ReturnStep::Done;
+        }
+        // Not after a launch: an app that is still starting can answer once
+        // and then block.
+        crate::input::try_give_foreground(prior, attempts > 0 && after != ReturnAfter::Launch);
+    }
+    step
+}
+
+/// Wait until a launched process first waits for input, which is typically
+/// when its main window is registered; 1 s at most. The polling covers the
+/// rest.
+async fn wait_for_first_input_idle(pid: u32) {
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         OpenProcess, WaitForInputIdle, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
-    };
-
-    if prior_foreground_addr == 0 {
-        tracing::trace!(
-            target: "launch_app.focus_restore",
-            "no prior foreground HWND to restore — skipping"
-        );
-        return;
-    }
-
-    // Without a captured spawned pid we have no ownership signal — any
-    // foreground change during the 3 s window might be the user
-    // legitimately Alt-Tabbing, and we shouldn't yank focus back. Skip
-    // the entire guard. This is the launcher-stub fallback case
-    // (rare for fresh launches).
-    if spawned_pid == 0 {
-        tracing::trace!(
-            target: "launch_app.focus_restore",
-            "no spawned pid captured — skipping focus-restore guard (no ownership signal)"
-        );
-        return;
-    }
-
-    // Phase 1: best-effort wait for the spawned process to finish initial
-    // window creation. WaitForInputIdle returns when the process pumps
-    // its first message — that's typically when the main window has
-    // registered. Capped at 1s; the polling loop below covers the rest.
-    if spawned_pid != 0 {
-        // PROCESS_SYNCHRONIZE is required by WaitForInputIdle;
-        // PROCESS_QUERY_LIMITED_INFORMATION is a no-op extra that some
-        // antivirus filters tolerate better than QUERY_INFORMATION.
-        // OpenProcess result is also `!Send` (HANDLE), so do the open +
-        // wait + close in one blocking task.
-        let _ = tokio::task::spawn_blocking(move || unsafe {
-            if let Ok(handle) = OpenProcess(
-                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-                false,
-                spawned_pid,
-            ) {
-                if !handle.is_invalid() {
-                    let _ = WaitForInputIdle(handle, 1000);
-                }
-                // Always close the handle, even if `is_invalid()` (cheap;
-                // matches the OpenProcess pairing convention used elsewhere
-                // in this crate).
-                let _ = CloseHandle(handle);
+    // A HANDLE is not `Send`, so open, wait and close in one blocking task.
+    // WaitForInputIdle needs PROCESS_SYNCHRONIZE; some antivirus filters accept
+    // PROCESS_QUERY_LIMITED_INFORMATION more readily than QUERY_INFORMATION.
+    let _ = tokio::task::spawn_blocking(move || unsafe {
+        // The process may be gone already, for example a launcher stub.
+        if let Ok(handle) = OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        ) {
+            if !handle.is_invalid() {
+                let _ = WaitForInputIdle(handle, 1000);
             }
-            // Silently no-op if OpenProcess failed (target may have already
-            // exited; rare for a fresh launch but not impossible for a
-            // launcher-stub).
-        })
-        .await;
-    }
-
-    // Phase 2: poll for "spawned app became foreground", then flip back.
-    // Reconstruct HWND only inside synchronous probes so the future state
-    // never holds an `!Send` value across an await point.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    loop {
-        if std::time::Instant::now() >= deadline {
-            tracing::trace!(
-                target: "launch_app.focus_restore",
-                "spawned pid {} did not steal foreground within deadline — no restore needed",
-                spawned_pid
-            );
-            return;
+            let _ = CloseHandle(handle);
         }
-        // Only restore when the current foreground window is owned by
-        // the spawned pid — otherwise the user may have legitimately
-        // Alt-Tabbed during the polling window and we'd be yanking
-        // focus away from them. Resolves fg_now's owning PID via
-        // GetWindowThreadProcessId and compares against spawned_pid.
-        let activated_then_restored: Option<bool> = {
-            let prior = HWND(prior_foreground_addr as *mut _);
-            let fg_now = unsafe { GetForegroundWindow() };
-            if fg_now == prior {
-                None
-            } else {
-                let mut fg_pid: u32 = 0;
-                let _ = unsafe { GetWindowThreadProcessId(fg_now, Some(&mut fg_pid)) };
-                if fg_pid != spawned_pid {
-                    // Foreground changed but to something we didn't
-                    // spawn (e.g. user Alt-Tabbed). Don't touch it.
-                    None
-                } else if !unsafe { IsWindow(prior) }.as_bool() {
-                    tracing::trace!(
-                        target: "launch_app.focus_restore",
-                        "prior foreground HWND no longer valid — skipping restore (spawned pid {} owns fg)",
-                        spawned_pid
-                    );
-                    Some(true)
-                } else {
-                    let ok = unsafe { SetForegroundWindow(prior) }.as_bool();
-                    if !ok {
-                        tracing::trace!(
-                            target: "launch_app.focus_restore",
-                            "SetForegroundWindow returned FALSE — likely foreground-lock denial; \
-                             prior HWND 0x{:x}, spawned pid {}",
-                            prior_foreground_addr,
-                            spawned_pid
-                        );
-                    } else {
-                        tracing::debug!(
-                            target: "launch_app.focus_restore",
-                            "restored prior foreground HWND 0x{:x} after spawned pid {} activated",
-                            prior_foreground_addr,
-                            spawned_pid
-                        );
-                    }
-                    Some(ok)
-                }
-            }
-        };
-        if activated_then_restored.is_some() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    })
+    .await;
 }
 
 /// Bound on one standard-user shell launch helper. It stays inside the 15 s
@@ -2296,7 +2310,9 @@ impl Tool for LaunchAppTool {
         // `Send` — `HWND` wraps `*mut c_void` and would taint the future
         // for the multi-threaded tokio runtime if held across `.await`.
         let foreground_before_addr: usize =
-            unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize };
+            tokio::task::spawn_blocking(|| crate::input::foreground_to_return_to(0))
+                .await
+                .unwrap_or_default();
 
         // Pure-function decision on whether to fire the post-launch
         // restore. Shape mirrors the resolved params — see
@@ -2750,13 +2766,11 @@ impl Tool for LaunchAppTool {
         if aumid_for_uwp.is_none() && restore_foreground {
             let spawned_pid_for_restore = pid;
             let target_foreground_addr = foreground_before_addr;
-            tokio::spawn(async move {
-                restore_foreground_polling_best_effort(
-                    target_foreground_addr,
-                    spawned_pid_for_restore,
-                )
-                .await;
-            });
+            tokio::spawn(restore_foreground_polling_best_effort(
+                target_foreground_addr,
+                spawned_pid_for_restore,
+                ReturnAfter::Launch,
+            ));
         }
 
         // When the packaged path was taken we still need to fan out any
@@ -3661,29 +3675,32 @@ impl Tool for ClickTool {
                     },
                 );
                 let btn_fg = button.clone();
-                let prev_fg_addr = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-                };
                 let mods_owned = modifiers.clone();
                 let activate = delivery == DeliveryMode::Foreground;
-                let send_result = tokio::task::spawn_blocking({
+                let after = if activate {
+                    ReturnAfter::Activation
+                } else {
+                    ReturnAfter::BackgroundClick
+                };
+                let send_result = run_with_foreground_return(hwnd, pid, after, {
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
-                        let mod_refs: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
                         if activate {
+                            let mod_refs: Vec<&str> =
+                                mods_owned.iter().map(String::as_str).collect();
                             crate::input::send_click_synthesized_active_mods(
                                 hwnd, tx, ty, count, &btn_fg, &mod_refs,
                             )
                         } else {
-                            crate::input::send_click_synthesized_mods(
-                                hwnd, tx, ty, count, &btn_fg, &mod_refs,
+                            // A background click with a modifier was refused above.
+                            crate::input::send_click_synthesized_background(
+                                hwnd, tx, ty, count, &btn_fg,
                             )
                         }
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 let half = if want_expand { "dropdown" } else { "press" };
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
@@ -3692,6 +3709,13 @@ impl Tool for ClickTool {
                     .with_structured(
                         json!({ "path": "msaa", "verified": false, "effect": "unverifiable" }),
                     ),
+                    Ok(Err(e)) if !activate => {
+                        crate::input::delivery::background_unavailable_error_with_cause(
+                            hwnd,
+                            EventKind::MouseClick,
+                            e.to_string(),
+                        )
+                    }
                     Ok(Err(e)) => ToolResult::error(e.to_string()),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
@@ -3833,10 +3857,7 @@ impl Tool for ClickTool {
                 }
                 let btn_fg = btn.clone();
                 let mods_owned = modifiers.clone();
-                let prev_fg_addr = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-                };
-                let send_result = tokio::task::spawn_blocking({
+                let send_result = run_with_foreground_return(hwnd, pid, ReturnAfter::Activation, {
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -3847,7 +3868,6 @@ impl Tool for ClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Performed SendInput click on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
@@ -4184,11 +4204,8 @@ impl Tool for ClickTool {
             // background-safe and would deliver the click without the
             // foreground swap the caller asked for).
             if delivery == DeliveryMode::Foreground {
-                let prev_fg_addr = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-                };
                 let mods_owned = modifiers.clone();
-                let send_result = tokio::task::spawn_blocking({
+                let send_result = run_with_foreground_return(hwnd, pid, ReturnAfter::Activation, {
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -4199,7 +4216,6 @@ impl Tool for ClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
                     Ok(Ok(())) => {
                         let click_word = match count {
@@ -4555,11 +4571,11 @@ impl Tool for TypeTextTool {
                 Photos, Settings) do not receive posted WM_CHAR, so pass an \
                 `element_token` from `get_window_state` there. In the background it \
                 returns `background_unavailable` for targets known to drop posted text \
-                (Chromium, WPF without a token). Native ConsoleHost on Windows ARM64 is hard-refused because it can \
-                accept synthesized Unicode events without delivering them; use a process \
-                or PTY setup channel instead. Legacy Win32 apps still use the PostMessage \
+                (Chromium, WPF without a token, Windows Terminal). A classic console window (cmd or \
+                PowerShell in conhost) takes posted text in either delivery mode and is not \
+                brought to the front for it. Legacy Win32 apps still use the PostMessage \
                 path, preserving the no-focus-steal property.\n\n\
-                `delay_ms` (0–200, default 30) spaces successive characters on the \
+                `delay_ms` (0–200, default 0) adds to the 4 ms between characters on the \
                 PostMessage path so autocomplete and IME can keep up. Ignored on the \
                 UIA path (SetValue is atomic).".into(),
             input_schema: json!({
@@ -4572,7 +4588,7 @@ impl Tool for TypeTextTool {
                     "element_token":{"type":"string","pattern":"^s[0-9a-f]{8}:[0-9]+$","description":"Opaque element handle from get_window_state. When supplied, type_text writes through UIA ValuePattern and reads that exact element back by handle. The shared ActionResult is confirmed only when the complete expected value is synchronously visible. If SetValue succeeds but read-back is stale or unavailable, the result is unverifiable with no escalation; take a fresh snapshot before retrying because deferred providers may publish only after this call returns."},
                     "x":{"type":"number","description":"Window-local screenshot-pixel X of the field to type into — the element px action form. Pass x,y (no element_token) and the tool pixel-clicks there to establish real renderer focus, then types. Use for Chromium/Electron inputs the UIA/WM_CHAR path can't reach. Read straight off the get_window_state PNG, same convention as click."},
                     "y":{"type":"number","description":"Window-local screenshot-pixel Y of the field (see x)."},
-                    "delay_ms":{"type":"integer","minimum":0,"maximum":200,"description":"Milliseconds between characters. Default 30."},
+                    "delay_ms":{"type":"integer","minimum":0,"maximum":200,"description":"Extra milliseconds between characters on the PostMessage path. Default 0."},
                     "delivery_mode": crate::input::delivery::delivery_mode_schema()
                 },"additionalProperties":false
             }),
@@ -4599,8 +4615,14 @@ impl Tool for TypeTextTool {
                 Err(error) => return ToolResult::error(error.to_string()),
             };
             let text_len = text.chars().count();
+            use crate::terminal::{type_text_policy, TypeTextPolicy};
+            let console = type_text_policy(hwnd, true) == TypeTextPolicy::Posted;
             return match tokio::task::spawn_blocking(move || {
-                crate::input::send_text_synthesized(hwnd, &text)
+                if console {
+                    crate::input::post_type_text(hwnd, &text)
+                } else {
+                    crate::input::send_text_synthesized(hwnd, &text)
+                }
             })
             .await
             {
@@ -4608,7 +4630,9 @@ impl Tool for TypeTextTool {
                     "Typed {text_len} character(s) into the foreground application (scope:desktop)."
                 ))
                 .with_structured(json!({
-                    "scope": "desktop", "path": "SendInput", "characters": text_len,
+                    "scope": "desktop",
+                    "path": if console { "PostMessage" } else { "SendInput" },
+                    "characters": text_len,
                     "effect": "unverifiable"
                 })),
                 Ok(Err(error)) => ToolResult::error(error.to_string()),
@@ -4689,7 +4713,7 @@ impl Tool for TypeTextTool {
             )),
             _ => None,
         };
-        let _delay_ms = args.u64_or("delay_ms", 30);
+        let extra_delay_ms = args.u64_or("delay_ms", 0).min(200);
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
@@ -4734,13 +4758,29 @@ impl Tool for TypeTextTool {
         }
         let text_len = text.chars().count();
 
-        // Native ConsoleHost can accept every synthesized Unicode event while
-        // dropping the text at the prompt (observed on Windows 11 ARM64).
-        // Classify terminal delivery before the foreground SendInput branch so
-        // an explicit foreground retry cannot bypass the hard refusal.
+        // Before the foreground SendInput branch: PowerShell in a classic
+        // console loses SendInput Unicode, so a console gets posted text.
         match crate::terminal::type_text_policy(hwnd, delivery.is_foreground()) {
-            crate::terminal::TypeTextPolicy::Unsupported => {
-                return crate::terminal::native_consolehost_type_text_error(hwnd);
+            crate::terminal::TypeTextPolicy::Posted => {
+                let posted = tokio::task::spawn_blocking(move || {
+                    crate::input::post_type_text_with_delay(hwnd, &text, extra_delay_ms)
+                })
+                .await;
+                return match posted {
+                    Ok(Ok(())) => ToolResult::text(format!(
+                        "📨 Sent {text_len} char(s) to the console window of pid {raw_pid} via \
+                         PostMessage. Pincer did not read them back; check the prompt with \
+                         get_window_state. Foreground delivery uses the same route here."
+                    ))
+                    .with_structured(json!({
+                        "path": "post_message", "characters": text_len,
+                        "verified": false, "effect": "unverifiable",
+                        // What happened, whichever mode the caller asked for.
+                        "delivery_mode": "background",
+                    })),
+                    Ok(Err(error)) => ToolResult::error(error.to_string()),
+                    Err(error) => ToolResult::error(format!("Task error: {error}")),
+                };
             }
             crate::terminal::TypeTextPolicy::ForegroundRequired => {
                 return crate::input::delivery::background_unavailable_error(
@@ -4995,7 +5035,8 @@ impl Tool for TypeTextTool {
                     None => read_focused_value_uia(verify_pid),
                 };
                 let before = read(verify_idx);
-                let post_res = crate::input::post_type_text(hwnd, &text_for_post);
+                let post_res =
+                    crate::input::post_type_text_with_delay(hwnd, &text_for_post, extra_delay_ms);
                 std::thread::sleep(std::time::Duration::from_millis(40));
                 let after = read(verify_idx);
                 let observed = post_message_readback_observed(
@@ -5023,7 +5064,7 @@ impl Tool for TypeTextTool {
                 match (&before, &after) {
                     (Some(_), Some(_)) if observed => ToolResult::text(format!(
                         "📨 Sent {text_len} char(s) to pid {raw_pid} via PostMessage \
-                         ({_delay_ms}ms delay; the field changed and now contains the \
+                         (the field changed and now contains the \
                          requested text, but the insertion point is not known). Take a \
                          fresh snapshot to verify the intended final value before retrying."
                     ))
@@ -5048,7 +5089,7 @@ impl Tool for TypeTextTool {
                     })),
                     _ => ToolResult::text(format!(
                         "📨 Sent {text_len} char(s) to pid {raw_pid} via PostMessage \
-                         ({_delay_ms}ms delay; not verified — could not read \
+                         (not verified — could not read \
                          the focused field back, e.g. the target isn't foreground or \
                          exposes no ValuePattern). If it didn't land, retry with \
                          delivery_mode:\"foreground\"."
@@ -6237,8 +6278,12 @@ impl Tool for ScrollTool {
                 approaches reach backgrounded windows.\n\n\
                 Mapping: `by: \"page\"` → SB_PAGEDOWN/UP/LEFT/RIGHT × amount; \
                 `by: \"line\"` → SB_LINEDOWN/UP/LEFT/RIGHT × amount.\n\n\
-                `element_token` scrolls that UIA element through its ScrollPattern instead; \
-                with `delivery_mode:\"foreground\"` a SendInput wheel is sent.".into(),
+                `element_token` scrolls that UIA element through its ScrollPattern instead, in \
+                either mode (Chromium windows refuse every background scroll). Without it, or \
+                when the element has none, \
+                `delivery_mode:\"foreground\"` brings the window to the front for a SendInput \
+                wheel at `x`,`y` (the window's center without them) and then gives the previous \
+                foreground back.".into(),
             input_schema: json!({
                 "type":"object","required":["direction"],"properties":{
                     "session": pincer_core::tool_schema::session_schema(),
@@ -6300,7 +6345,7 @@ impl Tool for ScrollTool {
             let ticks = sign * amount as i32;
             let dir_disp = direction.as_str();
             let result = tokio::task::spawn_blocking(move || {
-                crate::input::send_wheel_synthesized(sx, sy, ticks, horizontal)
+                crate::input::send_wheel_synthesized(None, sx, sy, ticks, horizontal)
             })
             .await;
             return match result {
@@ -6468,11 +6513,11 @@ impl Tool for ScrollTool {
             );
         }
         // delivery_mode:"foreground" — SendInput MOUSEEVENTF_WHEEL at the target
-        // window's screen center (send_wheel_synthesized). The wheel routes to
-        // the window under the cursor — queue-origin input Chromium/GTK accept —
-        // so it lands where PostMessage WM_*SCROLL is dropped. Mirrors the
-        // desktop-scope wheel branch above; `by` (line/page) folds into the tick
-        // count (page ≈ 3 detents).
+        // window's screen center or at x,y (send_wheel_synthesized), with the
+        // window brought to the front first, because the wheel goes to the
+        // window under the cursor. It is queue-origin input, which Chromium and
+        // GTK accept, so it lands where PostMessage WM_*SCROLL is dropped. `by`
+        // (line/page) folds into the tick count (page is 3 detents).
         if delivery == DeliveryMode::Foreground {
             let (horizontal, sign) = match direction.as_str() {
                 "up" => (false, 1),
@@ -6524,11 +6569,11 @@ impl Tool for ScrollTool {
             };
             let dir_disp = direction.clone();
             let tick_disp = ticks.abs();
-            let result = tokio::task::spawn_blocking({
+            let result = run_with_foreground_return(hwnd, pid, ReturnAfter::Activation, {
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
-                    crate::input::send_wheel_synthesized(cx, cy, ticks, horizontal)
+                    crate::input::send_wheel_synthesized(Some(hwnd), cx, cy, ticks, horizontal)
                 }
             })
             .await;
@@ -6921,10 +6966,7 @@ impl Tool for DoubleClickTool {
             }
             // delivery_mode:"foreground" — route through SendInput at the cached coords.
             if delivery == DeliveryMode::Foreground {
-                let prev_fg_addr = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-                };
-                let send_result = tokio::task::spawn_blocking({
+                let send_result = run_with_foreground_return(hwnd, pid, ReturnAfter::Activation, {
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -6939,7 +6981,6 @@ impl Tool for DoubleClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Sent double-click via SendInput on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
@@ -7036,10 +7077,7 @@ impl Tool for DoubleClickTool {
             }
             // delivery_mode:"foreground" — SendInput at screen coords with FG swap.
             if delivery == DeliveryMode::Foreground {
-                let prev_fg_addr = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-                };
-                let send_result = tokio::task::spawn_blocking({
+                let send_result = run_with_foreground_return(hwnd, pid, ReturnAfter::Activation, {
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -7054,7 +7092,6 @@ impl Tool for DoubleClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Sent double-click via SendInput to pid {pid} at screen ({sx_i},{sy_i}) (delivery_mode:foreground)."
@@ -7270,10 +7307,7 @@ impl Tool for RightClickTool {
                 };
             }
             if delivery == DeliveryMode::Foreground {
-                let prev_fg_addr = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-                };
-                let send_result = tokio::task::spawn_blocking({
+                let send_result = run_with_foreground_return(hwnd, pid, ReturnAfter::Activation, {
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -7288,7 +7322,6 @@ impl Tool for RightClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Sent right-click via SendInput on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
@@ -7382,10 +7415,7 @@ impl Tool for RightClickTool {
                 };
             }
             if delivery == DeliveryMode::Foreground {
-                let prev_fg_addr = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-                };
-                let send_result = tokio::task::spawn_blocking({
+                let send_result = run_with_foreground_return(hwnd, pid, ReturnAfter::Activation, {
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -7400,7 +7430,6 @@ impl Tool for RightClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Sent right-click via SendInput to pid {pid} at screen ({sx_i},{sy_i}) (delivery_mode:foreground)."
@@ -7449,7 +7478,9 @@ impl Tool for DragTool {
             name: "drag".into(),
             description: "Press-drag-release gesture from (from_x, from_y) to (to_x, to_y) in window-local screenshot pixels. \
                           duration_ms (default 500) is the wall-clock budget; steps (default 20) interpolates intermediate \
-                          WM_MOUSEMOVE events along the path. No focus steal. After a zoom call, pass from_zoom=true. \
+                          WM_MOUSEMOVE events along the path. No focus steal in the background; \
+                          delivery_mode:\"foreground\" brings the window to the front for the drag and then gives the \
+                          previous foreground back. After a zoom call, pass from_zoom=true. \
                           Drags that start on a window caption / title bar or resize border (i.e. moving or resizing the \
                           window itself) cannot be delivered in the background — the OS move/resize loop needs real pointer \
                           input — so they return background_unavailable; re-issue those with delivery_mode:\"foreground\".".into(),
@@ -7491,13 +7522,9 @@ impl Tool for DragTool {
             let duration_ms = input.duration_ms.unwrap_or(500);
             let steps = input.steps.unwrap_or(20) as usize;
             let button = input.button.unwrap_or(ClickButton::Left).as_str();
-            let hwnd = match crate::input::mouse::foreground_window() {
-                Ok(hwnd) => hwnd,
-                Err(error) => return ToolResult::error(error.to_string()),
-            };
             let native_drag = tokio::task::spawn_blocking(move || {
                 crate::input::mouse::send_drag_synthesized(
-                    hwnd,
+                    None,
                     from_x,
                     from_y,
                     to_x,
@@ -7680,26 +7707,24 @@ impl Tool for DragTool {
         // Slider thumbs (and any framework that polls GetKeyState during
         // its drag handler — PostMessage doesn't update per-thread input
         // state, so those targets see a button-up world during the drag
-        // and never start tracking). Subject to the same UIAccess
-        // foreground-lock constraint as send_click_synthesized.
+        // and never start tracking). It activates the target like a
+        // foreground click, so Windows can refuse it the same way.
         if delivery == DeliveryMode::Foreground {
             let btn_fg = button.clone();
             pin_overlay_above(&cursor_key, hwnd);
-            let prev_fg_addr = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-            };
-            let send_result = tokio::task::spawn_blocking(move || {
-                crate::input::mouse::send_drag_synthesized(
-                    hwnd,
-                    sx_from,
-                    sy_from,
-                    sx_to,
-                    sy_to,
-                    duration_ms,
-                    steps,
-                    &btn_fg,
-                )
-            });
+            let send_result =
+                run_with_foreground_return(hwnd, pid, ReturnAfter::Activation, move || {
+                    crate::input::mouse::send_drag_synthesized(
+                        Some(hwnd),
+                        sx_from,
+                        sy_from,
+                        sx_to,
+                        sy_to,
+                        duration_ms,
+                        steps,
+                        &btn_fg,
+                    )
+                });
             let visual_drag = track_overlay_drag(
                 cursor_key.clone(),
                 (f64::from(sx_from), f64::from(sy_from)),
@@ -7708,7 +7733,6 @@ impl Tool for DragTool {
                 steps,
             );
             let (send_result, ()) = tokio::join!(send_result, visual_drag);
-            tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
             let button_suffix = if button == "left" {
                 String::new()
             } else {
@@ -9130,6 +9154,51 @@ fn restore_foreground_after_menu(
     false
 }
 
+/// How long the keyboard focus may take to leave a menu bar by itself after
+/// the menu walk.
+const MENU_FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Put the keyboard focus inside `target` back on `before`, the child window
+/// that had it before the menu walk, when the walk left it on the menu bar.
+/// Returns false when that did not work. While the target is disabled or not
+/// in front, there is nothing to do and it returns true.
+///
+/// A menu bar can be a window of its own that takes the focus while its menu
+/// is open. A mouse click on a WinForms `MenuStrip` item gives the focus back
+/// afterward; opening the same menu through UI Automation does not, so text
+/// typed next was lost (GitHub's Windows 11 ARM64 and Windows Server 2025
+/// machines, 2026-12-24). A command that moved the focus itself, or opened a
+/// dialog, keeps what it did.
+fn return_focus_from_menu_bar(
+    target: windows::Win32::Foundation::HWND,
+    before: Option<windows::Win32::Foundation::HWND>,
+) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindowVisible};
+    let Some(before) = before else {
+        return true;
+    };
+    let started = std::time::Instant::now();
+    loop {
+        let Some(focused) = crate::input::focused_child(target) else {
+            return true;
+        };
+        if focused == before || !crate::uia::is_menu_window(focused.0 as usize as u64) {
+            return true;
+        }
+        if started.elapsed() >= MENU_FOCUS_SETTLE {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let usable =
+        |window| unsafe { IsWindowVisible(window).as_bool() && IsWindowEnabled(window).as_bool() };
+    if !usable(target) || unsafe { GetForegroundWindow() } != target {
+        return true;
+    }
+    usable(before) && crate::input::set_focused_child(before)
+}
+
 /// Close the menu a refused walk opened, and say whether a classic menu loop
 /// is still running afterward. `WM_CANCELMODE` to the target closed a
 /// Notepad, WinForms and WPF menu in the Windows 10 21H2 VM (2026-12-11); a
@@ -9240,16 +9309,18 @@ impl Tool for InvokeMenuTool {
             // Move the integer handle into the blocking worker and rebuild the
             // process-local wrapper there instead of carrying it across threads.
             let hwnd = HWND(hwnd_value as usize as *mut _);
-            let prior = unsafe { GetForegroundWindow() };
-            let needs_activation = prior != hwnd;
-            let used_activation_retry = if needs_activation {
-                activate_window_for_menu(hwnd)?
-            } else {
-                false
-            };
+            let prior = HWND(crate::input::foreground_to_return_to(hwnd_value) as *mut _);
+            crate::input::stop_foreground_return_from(hwnd);
+            let needs_activation = unsafe { GetForegroundWindow() } != hwnd;
+            let used_activation_retry = activate_window_for_menu(hwnd).inspect_err(|_| {
+                if !prior.0.is_null() {
+                    crate::input::give_foreground_back(prior, pid);
+                }
+            })?;
             if needs_activation {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
+            let focused_before = crate::input::focused_child(hwnd);
             let mut opened_menu = false;
             let result = crate::uia::invoke_menu_path(hwnd_value, &path, &mut opened_menu);
             // A refused path leaves open the menu it opened; close it before
@@ -9264,14 +9335,19 @@ impl Tool for InvokeMenuTool {
                     )
                 })
                 .unwrap_or_default();
-            let not_returned = (needs_activation
-                && !prior.0.is_null()
+            let focus_on_menu = (left_open.is_empty()
+                && !return_focus_from_menu_bar(hwnd, focused_before))
+            .then_some(
+                "; the menu bar kept the keyboard focus, so click the field to type into first",
+            )
+            .unwrap_or_default();
+            let not_returned = (!prior.0.is_null()
                 && !restore_foreground_after_menu(hwnd, prior, result.is_ok()))
             .then(|| foreground_not_returned(prior.0 as usize as u64))
             .unwrap_or_default();
             Ok((
                 result.map(|()| used_activation_retry),
-                format!("{left_open}{not_returned}"),
+                format!("{left_open}{focus_on_menu}{not_returned}"),
             ))
         })
         .await;
@@ -9660,40 +9736,31 @@ impl Tool for BringToFrontTool {
                     }
                 }
 
-                // Lock-free z-order raise FIRST: bring the window to the top of the
-                // normal band (the HWND_TOPMOST→HWND_NOTOPMOST force-to-front trick)
-                // so it's brought to the VISIBLE front even when the foreground-lock
-                // denies focus. SWP_NOACTIVATE → no focus steal; SetWindowPos z-order
-                // is not gated by the foreground-lock / UIAccess. This is the same
-                // technique the delivery_mode:"foreground" pointer path uses.
-                let raised = unsafe {
-                    let a = SetWindowPos(
-                        target,
-                        HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                    )
-                    .is_ok();
-                    let b = SetWindowPos(
-                        target,
-                        HWND_NOTOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                    )
-                    .is_ok();
-                    a && b
-                };
+                // Ask for the top of the normal band first (HWND_TOPMOST, then
+                // HWND_NOTOPMOST): the foreground lock can deny the activation
+                // below, and it does not cover window order. SetWindowPos can
+                // report success and change nothing, so its results are not
+                // used; `raised` below reads the order itself.
+                for band in [HWND_TOPMOST, HWND_NOTOPMOST] {
+                    let _ = unsafe {
+                        SetWindowPos(
+                            target,
+                            band,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                        )
+                    };
+                }
+                crate::input::note_raise();
 
                 // The caller explicitly requested a visible transition, so the
                 // shared foreground helper may claim the most-recent-input token.
                 let _ = unsafe { crate::input::force_foreground_assisted(target) };
                 let now_fg = unsafe { GetForegroundWindow() };
+                let raised = now_fg == target || crate::win32::is_above(target, now_fg);
 
                 // A restored HWND can stop reporting iconic before its compositor
                 // surface is painted. Flush DWM before returning, but do not make
@@ -9717,10 +9784,11 @@ impl Tool for BringToFrontTool {
                          Windows kept foreground on hwnd 0x{now:x}; foreground activation failed."
                     )
                 } else {
-                    format!(
-                        "bring_to_front could neither focus nor raise target 0x{hwnd:x} (current \
-                         foreground 0x{now:x})."
-                    )
+                    let front = match now {
+                        0 => "no window has the foreground".to_owned(),
+                        _ => format!("hwnd 0x{now:x} has it and is above the target"),
+                    };
+                    format!("bring_to_front: hwnd 0x{hwnd:x} did not get the foreground; {front}.")
                 };
                 let structured = if focused {
                     json!({
