@@ -16,8 +16,10 @@ pub mod mouse;
 
 pub(crate) use inject::{
     force_foreground_assisted, force_foreground_attached, foreground_to_return_to,
-    give_foreground_back, note_raise, raise_in_window_order, stop_foreground_return_from,
-    try_give_foreground, wait_after_raise, ForegroundReturn,
+    give_foreground_back, held_menu, is_app_switcher, note_raise, open_menu, raise_in_window_order,
+    send_input, stop_foreground_return_from, try_give_foreground, user_goes_elsewhere,
+    wait_after_raise, wait_for_menu, watch_for_menu, window_to_activate, ForegroundReturn,
+    ReturnPause,
 };
 pub use inject::{
     inject_click_screen, point_in_window_bounds, point_on_virtual_desktop, window_is_iconic,
@@ -33,6 +35,7 @@ pub use mouse::{
     has_chromium_descendant, is_chromium_target_window, post_click, post_click_screen,
     send_click_synthesized_active_mods, send_click_synthesized_background, send_wheel_synthesized,
 };
+pub(crate) use mouse::{is_open_popup_of, open_popups};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Security::{

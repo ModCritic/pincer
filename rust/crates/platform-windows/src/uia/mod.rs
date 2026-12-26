@@ -334,6 +334,18 @@ impl MenuPathError {
     }
 }
 
+/// Run the default action of an MSAA menu entry: it opens a submenu, or runs
+/// the command. LibreOffice Writer did both with 26.8.4 on GitHub's Windows
+/// Server 2025 and Windows 11 ARM64 machines (2026-12-25).
+unsafe fn invoke_msaa_menu_element(element_ptr: usize) -> Result<(), MenuPathError> {
+    use windows::Win32::UI::Accessibility::IAccessible;
+    const CHILDID_SELF: i32 = 0;
+    let entry = std::mem::ManuallyDrop::new(IAccessible::from_raw(element_ptr as *mut _));
+    entry
+        .accDoDefaultAction(&windows::core::VARIANT::from(CHILDID_SELF))
+        .map_err(|error| MenuPathError::Action(format!("accDoDefaultAction failed: {error}")))
+}
+
 unsafe fn invoke_menu_element(
     element_ptr: usize,
     final_segment: bool,
@@ -378,18 +390,37 @@ unsafe fn invoke_menu_element(
 const MENU_LEVEL_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 const MENU_LEVEL_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// Whether a menu level that lists no entry yet may still be opening, after
+/// `looks` looks at it. One look can take longer than [`MENU_LEVEL_WAIT`]: the
+/// first one at LibreOffice's Edit menu used up that time on GitHub's Windows
+/// 11 ARM64 machine (2026-12-25).
+fn may_still_open(looks: u32, elapsed: std::time::Duration) -> bool {
+    looks < 3 || elapsed < MENU_LEVEL_WAIT
+}
+
+/// What [`invoke_menu_path`] did on the way.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MenuWalk {
+    /// How many menu levels it opened.
+    pub open_levels: usize,
+    /// Whether the menu is reached through MSAA (LibreOffice's), not UIA.
+    pub msaa: bool,
+}
+
 /// Resolve and invoke an exact application menu path from fresh UIA state at
-/// every hop. No cached element index survives a menu mutation.
-/// `opened_menu` is set once a hop has expanded an entry, so a caller can
-/// close the menu a refused path leaves open.
+/// every hop. No cached element index survives a menu mutation. `walk` is kept
+/// up to date for a refused path too, so a caller can close the menu it leaves
+/// open.
 pub fn invoke_menu_path(
     hwnd: u64,
     path: &[String],
-    opened_menu: &mut bool,
+    walk: &mut MenuWalk,
 ) -> Result<(), MenuPathError> {
     for depth in 0..path.len() {
         let started = std::time::Instant::now();
+        let mut looks = 0;
         let (result, popup, matches) = loop {
+            looks += 1;
             let result = walk_tree(hwnd, None);
             // The popup menu, if any, that the previous hop's segment opened.
             let popups = match path[..depth].last() {
@@ -410,7 +441,7 @@ pub fn invoke_menu_path(
             // all, not for a label that a listed level lacks.
             let opening = depth > 0
                 && matches.is_empty()
-                && started.elapsed() < MENU_LEVEL_WAIT
+                && may_still_open(looks, started.elapsed())
                 && menu_level_labels(&result.nodes, &path[..depth], popup).is_empty();
             if !opening {
                 break (result, popup, matches);
@@ -443,10 +474,9 @@ pub fn invoke_menu_path(
             }
         };
         let target = &result.nodes[target_index];
-        let error = if target.msaa_role.is_some() {
-            Some(MenuPathError::Path(format!(
-                "menu path segment {depth} is exposed only through MSAA, not UI Automation"
-            )))
+        walk.msaa = target.msaa_role.is_some();
+        let error = if walk.msaa {
+            unsafe { invoke_msaa_menu_element(target.element_ptr) }.err()
         } else {
             unsafe { invoke_menu_element(target.element_ptr, depth + 1 == path.len()) }.err()
         };
@@ -462,7 +492,7 @@ pub fn invoke_menu_path(
             });
         }
         if depth + 1 != path.len() {
-            *opened_menu = true;
+            walk.open_levels += 1;
             std::thread::sleep(std::time::Duration::from_millis(80));
         }
     }
@@ -1551,6 +1581,16 @@ mod menu_path_tests {
         let popups = popup_menus_labelled(nodes, expanded);
         assert!(popups.len() <= 1, "{popups:?}");
         popups.first().copied()
+    }
+
+    #[test]
+    fn an_empty_menu_level_gets_three_looks_and_at_least_the_whole_wait() {
+        let slow_look = std::time::Duration::from_secs(5);
+        let quick_look = std::time::Duration::from_millis(100);
+        assert!(super::may_still_open(1, slow_look));
+        assert!(super::may_still_open(2, slow_look));
+        assert!(!super::may_still_open(3, slow_look));
+        assert!(super::may_still_open(9, quick_look));
     }
 
     #[test]

@@ -10,20 +10,21 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    IsWindowEnabled, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE,
-    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+    IsWindowEnabled, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChildWindowFromPointEx, EnumChildWindows, GetAncestor, GetClassLongPtrW, GetCursorPos,
-    GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowTextLengthW,
-    GetWindowThreadProcessId, IsChild, IsIconic, PostMessageW, SetCursorPos, WindowFromPoint,
-    CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE,
-    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WS_CAPTION, WS_EX_TOOLWINDOW,
+    ChildWindowFromPointEx, EnumChildWindows, EnumWindows, GetAncestor, GetClassLongPtrW,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongW,
+    GetWindowTextLengthW, GetWindowThreadProcessId, IsChild, IsIconic, IsWindowVisible,
+    PostMessageW, SetCursorPos, WindowFromPoint, CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE,
+    CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDBLCLK,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 
 const MK_LBUTTON: u32 = 0x0001;
@@ -561,6 +562,47 @@ fn is_popup_of(target: HWND, popup: HWND) -> bool {
         && has_window_on_thread(target, unsafe { GetWindowThreadProcessId(popup, None) })
 }
 
+/// Whether `popup` is a menu, a drop-down or a similar window that is open over
+/// `window`. A dialog is not, with or without a title bar, and neither is a
+/// tooltip or a shadow.
+pub(crate) fn is_open_popup_of(window: HWND, popup: HWND) -> bool {
+    if window.0.is_null() || popup.0.is_null() || window == popup {
+        return false;
+    }
+    let style = unsafe { GetWindowLongW(popup, GWL_STYLE) } as u32;
+    let ex_style = unsafe { GetWindowLongW(popup, GWL_EXSTYLE) } as u32;
+    let class = crate::input::delivery::read_class_name(popup.0 as usize as u64);
+    // #32768 is Windows' own menu, SALTMPSUBFRAME LibreOffice's menus and
+    // drop-downs. Other toolkits mark theirs as tool windows.
+    let like_a_menu = class == "#32768"
+        || class.starts_with("SALTMPSUBFRAME")
+        || ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0;
+    unsafe { IsWindowVisible(popup) }.as_bool()
+        && like_a_menu
+        && style & WS_CAPTION.0 != WS_CAPTION.0
+        && ex_style & WS_EX_TRANSPARENT.0 == 0
+        && !matches!(class.as_str(), "SysShadow" | "tooltips_class32")
+        && is_popup_of(window, popup)
+}
+
+/// The windows for which [`is_open_popup_of`] holds.
+pub(crate) fn open_popups(window: HWND) -> Vec<usize> {
+    unsafe extern "system" fn visit(candidate: HWND, all: LPARAM) -> BOOL {
+        let all = unsafe { &mut *(all.0 as *mut Vec<usize>) };
+        all.push(candidate.0 as usize);
+        BOOL::from(true)
+    }
+    let mut popups: Vec<usize> = Vec::new();
+    let _ = unsafe {
+        EnumWindows(
+            Some(visit),
+            LPARAM(std::ptr::from_mut(&mut popups) as isize),
+        )
+    };
+    popups.retain(|&candidate| is_open_popup_of(window, HWND(candidate as *mut _)));
+    popups
+}
+
 /// Whether `target` or one of its child windows runs on `thread`.
 fn has_window_on_thread(target: HWND, thread: u32) -> bool {
     struct Search {
@@ -626,7 +668,7 @@ pub fn send_click_synthesized_active_mods(
     button: &str,
     modifiers: &[&str],
 ) -> Result<()> {
-    let target = pointer_target(target)?;
+    let target = crate::input::window_to_activate(pointer_target(target)?);
     let identity = activate_for_pointer(target, sx, sy)?;
     press_at(sx, sy, count, button, modifiers, ACTIVE_SETTLE)?;
     let actual = unsafe { GetForegroundWindow() };
@@ -737,7 +779,7 @@ fn press_at(
     let (mod_downs, mod_ups) = crate::input::keyboard::modifier_hold_inputs(modifiers);
     let mut sent_ok = true;
     if !mod_downs.is_empty() {
-        let sent = unsafe { SendInput(&mod_downs, std::mem::size_of::<INPUT>() as i32) };
+        let sent = crate::input::send_input(&mod_downs);
         sent_ok = sent as usize == mod_downs.len();
         sleep(Duration::from_millis(5));
     }
@@ -755,7 +797,7 @@ fn press_at(
             pointer_event(None, down_flag),
             pointer_event(None, up_flag),
         ];
-        let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
+        let sent = crate::input::send_input(&events);
         if sent as usize != events.len() {
             sent_ok = false;
             break;
@@ -766,11 +808,11 @@ fn press_at(
     }
 
     if !mod_ups.is_empty() {
-        let released = unsafe { SendInput(&mod_ups, std::mem::size_of::<INPUT>() as i32) };
+        let released = crate::input::send_input(&mod_ups);
         if released as usize != mod_ups.len() {
             // A second release attempt is safe and reduces the chance of a
             // partially inserted chord leaving system modifier state held.
-            let _ = unsafe { SendInput(&mod_ups, std::mem::size_of::<INPUT>() as i32) };
+            let _ = crate::input::send_input(&mod_ups);
             sent_ok = false;
         }
     }
@@ -832,9 +874,7 @@ pub fn send_drag_synthesized(
 
     let mut prev_cursor = POINT::default();
     let _ = unsafe { GetCursorPos(&mut prev_cursor) };
-    let send = |events: &[INPUT]| unsafe {
-        SendInput(events, std::mem::size_of::<INPUT>() as i32) as usize == events.len()
-    };
+    let send = |events: &[INPUT]| crate::input::send_input(events) as usize == events.len();
 
     // SetCursorPos and MOUSEEVENTF_MOVE in lockstep, so both the visible
     // pointer and the system input queue follow the same path: WPF's drag
@@ -940,7 +980,7 @@ pub fn send_wheel_synthesized(
     let mut prev_cursor = POINT::default();
     let _ = unsafe { GetCursorPos(&mut prev_cursor) };
     let _ = unsafe { SetCursorPos(sx, sy) };
-    let sent = unsafe { SendInput(&[wheel], std::mem::size_of::<INPUT>() as i32) };
+    let sent = crate::input::send_input(&[wheel]);
     if sent == 1 {
         sleep(if target.is_some() {
             ACTIVE_SETTLE

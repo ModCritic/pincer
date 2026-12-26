@@ -21,9 +21,9 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
-    KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
+    MapVirtualKeyW, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
+    VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -511,8 +511,8 @@ pub fn send_key_synthesized_after_focus(
         events.push(key_input(*mvk, true));
     }
 
-    with_confirmed_foreground(target, "key delivery", focus, |_, _| unsafe {
-        let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
+    with_confirmed_foreground(target, "key delivery", focus, |_, _| {
+        let sent = crate::input::send_input(&events);
         if sent as usize != events.len() {
             bail!(
                 "SendInput inserted only {sent} of {} events. Windows blocked the \
@@ -536,8 +536,8 @@ pub fn send_key_synthesized_after_focus(
 /// PostMessage: if the foreground swap is rejected
 /// or the input is blocked, it bails with the same diagnostic
 /// `send_key_synthesized` returns, so the caller gets an honest error instead
-/// of a false success. Required for VCL/LibreOffice document grids and other
-/// targets where PostMessage WM_CHAR is silently dropped.
+/// of a false success. Required for targets where PostMessage WM_CHAR is
+/// silently dropped, such as Chromium.
 /// Attached delivery paces one UTF-16 unit or line break at a time.
 pub fn send_text_synthesized(hwnd: u64, text: &str) -> Result<()> {
     send_text_synthesized_after_focus(hwnd, text, || Ok(()))
@@ -608,7 +608,7 @@ pub fn send_text_synthesized_after_focus(
         for unit in &units {
             events.extend_from_slice(&unit_events(unit)[..2]);
         }
-        let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
+        let sent = crate::input::send_input(&events);
         if sent as usize != events.len() {
             bail!(
                 "SendInput inserted only {sent} of {} key events. Windows blocked \
@@ -655,9 +655,19 @@ fn with_confirmed_foreground<T>(
     focus: impl FnOnce() -> Result<()>,
     body: impl FnOnce(Option<&InputQueueAttachment>, ForegroundTarget) -> Result<T>,
 ) -> Result<T> {
-    let previous = HWND(crate::input::foreground_to_return_to(target.0 as usize as u64) as *mut _);
+    let target = crate::input::window_to_activate(target);
+    let pause = crate::input::ReturnPause::for_open_menu(target);
+    let previous = if pause.is_some() {
+        // The return that keeps it there goes on after this, and ends when
+        // the menu closes.
+        HWND::default()
+    } else {
+        let previous =
+            HWND(crate::input::foreground_to_return_to(target.0 as usize as u64) as *mut _);
+        let _ = unsafe { crate::input::force_foreground_assisted(target) };
+        previous
+    };
     let target_pid = crate::win32::window_owner_pid(target.0 as usize as u64).unwrap_or_default();
-    let _ = unsafe { crate::input::force_foreground_assisted(target) };
     if !wait_for_exact_foreground(target, Duration::from_millis(500)) {
         let actual = unsafe { GetForegroundWindow() };
         if !previous.0.is_null() {
@@ -781,7 +791,7 @@ impl InputQueueAttachment {
         let toggled = || unsafe { GetKeyState(DRAIN_SENTINEL_VK.0 as i32) } & 1;
         let before = toggled();
         let sentinel = [sentinel_key_input(false), sentinel_key_input(true)];
-        let sent = unsafe { SendInput(&sentinel, std::mem::size_of::<INPUT>() as i32) };
+        let sent = crate::input::send_input(&sentinel);
         if sent as usize != sentinel.len() {
             sleep(Duration::from_millis(40));
             return false;
@@ -806,7 +816,7 @@ impl InputQueueAttachment {
     fn send_and_await_read(&self, events: &[INPUT], timeout: Duration) -> UnitRead {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
         let before = unsafe { GetKeyState(DRAIN_SENTINEL_VK.0 as i32) } & 1;
-        let sent = unsafe { SendInput(events, std::mem::size_of::<INPUT>() as i32) };
+        let sent = crate::input::send_input(events);
         if (sent as usize) < events.len() {
             return UnitRead::Short(sent);
         }

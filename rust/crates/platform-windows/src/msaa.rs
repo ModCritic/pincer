@@ -61,6 +61,10 @@ const ROLE_SYSTEM_BUTTONDROPDOWNGRID: i32 = 0x3A;
 const ROLE_SYSTEM_PAGETABLIST: i32 = 0x3C;
 const ROLE_SYSTEM_SPLITBUTTON: i32 = 0x3E;
 
+// MSAA state bits (subset; full list in oleacc.h).
+const STATE_SYSTEM_UNAVAILABLE: i32 = 0x1;
+const STATE_SYSTEM_INVISIBLE: i32 = 0x8000;
+
 const MAX_DEPTH: usize = 25;
 const MAX_TOTAL_ELEMENTS: usize = 5000;
 
@@ -128,11 +132,27 @@ unsafe fn walk(
     counter: &mut usize,
     budget: &mut WalkBudget,
 ) {
-    if depth >= MAX_DEPTH || !budget.admit() {
+    if depth >= MAX_DEPTH {
         return;
     }
-
     let self_var: VARIANT = VARIANT::from(0i32); // CHILDID_SELF
+    let state: Option<i32> = acc
+        .get_accState(&self_var)
+        .ok()
+        .and_then(|v| variant_to_i32(&v));
+    // Hidden elements stay out, with everything in them, and do not count
+    // against the budget (its clock still does). LibreOffice Writer listed 951
+    // of its 1112 elements as invisible, the entries of closed menus and
+    // drop-down lists among them, and none held a visible one (26.8.4 on
+    // GitHub's Windows Server 2025 machine, 2026-12-25). The toolbar comes
+    // after the menus, so a default read never got to it.
+    let hidden = depth > 0 && state.is_some_and(|state| state & STATE_SYSTEM_INVISIBLE != 0);
+    if hidden && !budget.expired() {
+        return;
+    }
+    if !budget.admit() {
+        return;
+    }
 
     // Properties — each call wrapped to swallow per-element COM errors.
     let role_int: Option<i32> = acc
@@ -168,6 +188,7 @@ unsafe fn walk(
         }
     };
 
+    let enabled = state.map(|state| state & STATE_SYSTEM_UNAVAILABLE == 0);
     let control_type = role_to_control_type(role_int.unwrap_or(0));
     let actions = actions_for(role_int.unwrap_or(0), default_action.as_deref());
     let is_actionable = !actions.is_empty();
@@ -196,7 +217,7 @@ unsafe fn walk(
                 automation_id: None,
                 help_text: None,
                 actions: actions.clone(),
-                enabled: None,
+                enabled,
                 selected: None,
                 element_ptr: ptr,
                 center_x,
@@ -217,7 +238,7 @@ unsafe fn walk(
                 automation_id: None,
                 help_text: None,
                 actions: Vec::new(),
-                enabled: None,
+                enabled,
                 selected: None,
                 element_ptr: ptr,
                 center_x: 0,

@@ -32,12 +32,12 @@ strict no-foreground:
 
 | `delivery_mode`          | Behavior on Windows                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `"background"` (DEFAULT) | Never fronts and **never raises/restacks** the target, macOS-aligned (mirrors CGEvent-to-pid). **Pixel clicks**: a UIA hit-test at the point first (accessibility-channel Invoke, works on UWP / WinUI3 / Win11 packaged apps, no flash); if that misses, coordinate-injected pen/touch, **but only when the target is the _visible_ window at that point**; PostMessage for plain Win32. Chromium windows skip the hit-test: a single left click is posted, other clicks are pen-injected. It returns a structured error (rather than raising or fronting): `background_occluded` when a pen-injected target is **occluded** at the point, `background_uipi_blocked` when a higher-integrity target blocks the injection, and `background_unavailable` when the event kind is known-dropped (for example Chromium keys, text and scroll, any scroll at `x,y`, WPF drags, VCL/LibreOffice accelerators, Windows Terminal, mintty and Vim text, WPF text with no `element_token`) or a pen-injected click uses the middle button. **No foreground swap, ever.** An element click on an MSAA-only tree (LibreOffice) is a SendInput click that moves the real cursor there and back; when another window covers the element it returns `background_occluded`. A pen-injected click on a window that turns pen input into mouse input (WPF, for example) moves the real cursor to the point and leaves it there; see [Pen injection and the user's cursor](#pen-injection-and-the-users-cursor). |
+| `"background"` (DEFAULT) | Never fronts and **never raises/restacks** the target, macOS-aligned (mirrors CGEvent-to-pid). **Pixel clicks**: a UIA hit-test at the point first (accessibility-channel Invoke, works on UWP / WinUI3 / Win11 packaged apps, no flash); if that misses, coordinate-injected pen/touch, **but only when the target is the _visible_ window at that point**; PostMessage for plain Win32. Chromium windows skip the hit-test: a single left click is posted, other clicks are pen-injected. It returns a structured error (rather than raising or fronting): `background_occluded` when a pen-injected target is **occluded** at the point, `background_uipi_blocked` when a higher-integrity target blocks the injection, and `background_unavailable` when the event kind is known-dropped (for example Chromium keys, text and scroll, any scroll at `x,y`, WPF drags, LibreOffice accelerators, right clicks and drags, Windows Terminal, mintty and Vim text, WPF text with no `element_token`) or a pen-injected click uses the middle button. **Pincer never swaps the foreground for it.** LibreOffice can bring itself to the front for a posted click; Pincer then gives the foreground back. An element click on an MSAA-only tree (LibreOffice) is a SendInput click that moves the real cursor there and back; when another window covers the element it returns `background_occluded`. A pen-injected click on a window that turns pen input into mouse input (WPF, for example) moves the real cursor to the point and leaves it there; see [Pen injection and the user's cursor](#pen-injection-and-the-users-cursor). |
 | `"foreground"`           | SendInput with brief `SetForegroundWindow(target)` → restore. The explicit, agent-chosen rung where fronting IS allowed: required to reach occluded targets, Chromium keys, text and scroll, VCL accelerators, WPF drag, Windows Terminal, and canvas / custom-drawn surfaces with no UIA peer. Implemented for **every** input tool: `type_text` (SendInput Unicode via `send_text_synthesized`) and `scroll` (SendInput wheel via `send_wheel_synthesized`) included. Clicks, `drag` and `scroll` at a point also check, once the target is in front, that the point belongs to it or to its own menu, drop-down or dialog; when another window still covers it (an always-on-top one, for example), or the target is minimized or behind its own dialog, they return `foreground_unavailable` and send nothing. A drag also checks, 40 ms after its press, that the target is still in front, and otherwise lets go and returns `foreground_unavailable`. Exceptions: `hotkey` on a XAML / UWP host uses the UIA accelerator path in either mode; and `type_text` to a classic console window (`ConsoleWindowClass`: cmd or PowerShell in conhost) posts its characters in either mode, and does not bring the window to the front for them. The activation and restoration are scoped to that action.                                                                                                                                                                                                                       |
 
-A `background` call never steals focus, and it never raises, restacks, or
-flashes: no z-order raise for occluded targets, no focus-activate for WPF
-drags, and no hidden focus-grab for keystrokes. When strict background delivery
+In a `background` call Pincer never takes the focus, and it never raises,
+restacks, or flashes: no z-order raise for occluded targets, no focus-activate
+for WPF drags, and no hidden focus-grab for keystrokes. When strict background delivery
 can't land, the tool returns `background_unavailable` (or `background_occluded`
 / `background_uipi_blocked`) and the agent decides whether to escalate to
 `delivery_mode:"foreground"`, the rung where fronting is explicitly opted into.
@@ -123,8 +123,7 @@ worker is a daemon-internal, default-off service boundary and public clients
 must never connect to its pipe directly. Alternatively, for tasks
 that produce a file: generate the document and `launch_app` it instead of
 driving the GUI (e.g. building a spreadsheet and opening it in LibreOffice
-Calc rather than typing into the grid, which is dropped on the VCL
-background path).
+Calc rather than typing it in cell by cell).
 
 Before running any shell command, ask: **"does this raise, activate,
 foreground, or steal focus from any app?"** If yes, don't run it.
@@ -264,15 +263,23 @@ rules](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-se
 **`launch_app` foreground-restore behaviour (Windows).** In addition to
 `SW_SHOWNOACTIVATE`, a desktop `launch_app` notes the foreground window before
 the spawn (or the window an action that just ended still has to give the
-foreground back to) and schedules a post-spawn polling restore (every 100 ms for up
-to 3 s) that flips the foreground back to the prior window once the
-spawned app has actually activated. This mirrors the internal
-focus-steal suppressor of the macOS `launch_app`. For `urls`-only invocations (open these links in the
-default browser, no app-identifying field) the restore is **skipped**,
-because the user explicitly asked for the page to come up. The restore is
-best-effort: `SetForegroundWindow` from non-UIAccess processes is subject
-to Windows' foreground-lock and may silently no-op: failures are logged
-at `tracing::trace!` and not surfaced as errors.
+foreground back to) and schedules a post-spawn polling restore (every 100 ms)
+that flips the foreground back to the prior window whenever a window of the
+spawned process, or of a process it started, has taken it: LibreOffice's
+windows belong to a child process, and its splash screen, main window and first
+dialog each take it. It ends 4 s after the spawn, or 3 s after the last time
+the app took the foreground (15 s in all at most). It ends earlier when the
+user goes to the new app (Alt+Tab, a Windows key, the taskbar, or a click
+outside the prior app less than a second before), when a Pincer action brings
+that app to the front, or when Windows refuses the change five times in a row.
+When the user goes to a third app meanwhile, that one gets the foreground back.
+This mirrors the internal focus-steal suppressor of the macOS `launch_app`. For
+`urls`-only invocations (open these links in the default browser, no
+app-identifying field) the restore is **skipped**, because the user explicitly
+asked for the page to come up. The restore is best-effort:
+`SetForegroundWindow` from non-UIAccess processes is subject to Windows'
+foreground-lock and may silently no-op: failures are logged at
+`tracing::debug!` and not surfaced as errors.
 
 **`hotkey` modifier dispatch on Chromium/Electron (Windows).** When
 the target is detected as a Chromium-family window (`Chrome_WidgetWin_*`
@@ -324,16 +331,24 @@ clicks, drags and scrolls activate the target and do no synchronous restore. A
 polling guard (`restore_foreground_polling_best_effort`, which `launch_app`
 uses too) then gives the foreground back to the previous window: it sees a
 window of the target's pid in front, asks Windows for the change, checks that
-it worked, and tries up to three times. It stops as soon as the previous window
-or another app is in front, so a user who switched away is left alone and a
-later Chromium re-activation (focus().activate() / WebContents::Activate()) is
-not undone. There is no guard when the target was in front before the action.
-The next foreground action on the same app stops a guard that is still running
-and gives the foreground back to the window that guard was for. A background
-click on an MSAA-only tree starts a guard as well, because the app can activate
-itself for it; that one keeps watching for up to 3 s while the previous window
-stays in front. The guard is asynchronous and best-effort, so the tool response
-is not proof that the previous foreground has already been restored.
+it worked, and tries up to five times. It stops as soon as the previous window
+or another app is in front, so a user who switched away is left alone, as is
+one who went to the target itself (Alt+Tab, a Windows key, or a click outside
+their own app less than a second before). A later Chromium re-activation
+(focus().activate() / WebContents::Activate()) is not undone either. After a
+right click, the guard waits while the menu it opened is open (at most 15 s
+after the last click on it), because a menu closes when another window comes to
+the front. The click's result names the menu's window: read it with
+`get_window_state`, then click an entry or press keys, and the guard gives the
+foreground back once the menu has closed. `list_windows` leaves menus out,
+because they have no title. There is no guard when the target was in front
+before the action. The next foreground action on the same app stops a guard
+that is still running and gives the foreground back to the window that guard
+was for. A background click on a LibreOffice window starts a guard as well,
+because LibreOffice can bring itself to the front for it; that one keeps
+watching for up to 3 s while the previous window stays in front. The guard is
+asynchronous and best-effort, so the tool response is not proof that the
+previous foreground has already been restored.
 
 ## Transport
 
@@ -602,8 +617,8 @@ It uses `ExpandCollapsePattern` at intermediate hops and `InvokePattern` or
 after every expansion. That covers WPF menus and classic Win32 menus
 (Notepad's, a WinForms `MainMenu`'s). A classic menu opens each level as a
 popup that UIA lists beside the menu bar; `invoke_menu` reads the next level
-from the popup the previous segment opened, waiting up to 1.5 s for it, and
-compares a classic entry's label without the shortcut UIA puts after a tab, so
+from the popup the previous segment opened, waiting 1.5 s for it (and looking
+at least three times), and compares a classic entry's label without the shortcut UIA puts after a tab, so
 `["Edit", "Undo"]` finds Notepad's `Undo\tCtrl+Z`. It refuses ambiguous,
 missing, or disabled segments (`menu_path_unavailable`) and never falls back
 to pixels. A refused path closes the menu it opened (`WM_CANCELMODE` to the
@@ -614,9 +629,11 @@ activates the target window for the menu walk (unless it is already in front)
 and then gives the previous foreground back, once a classic menu's loop has
 ended. A menu bar that is a window of its own (a WinForms `MenuStrip`) can keep
 the keyboard focus after its item ran; `invoke_menu` then puts it back on the
-control that had it, unless the command moved it or opened a dialog. When
-Windows does not activate the target, the refusal is
-`foreground_unavailable`, and when Windows does not give the foreground back,
+control that had it, unless the command moved it or opened a dialog.
+LibreOffice's menus are walked through MSAA: each entry's default action opens
+its submenu or runs it, and after a refused path Pincer presses Escape once for
+each menu that is open. When Windows does not activate the target, the refusal
+is `foreground_unavailable`, and when Windows does not give the foreground back,
 the result says so and names that window. A pattern call that fails on a
 segment it found is `menu_action_failed`.
 
@@ -693,7 +710,8 @@ there even for UWP targets: this is expected and
 windows get a pen-injected click instead (`route:"global_input"`). WinUI3
 windows refuse them with `background_unavailable`, except a left
 multi-click on an `element_token` whose element supports Invoke, which
-becomes repeated UIA Invokes.
+becomes repeated UIA Invokes. LibreOffice windows refuse right clicks the
+same way.
 To open a UWP context menu,
 prefer `hotkey({pid, keys: ["shift", "f10"]})` against the focused
 UWP element.
@@ -854,15 +872,23 @@ does the video of a Pincer recording.
   silent no-op on UWP). Switch to `element_token` mode. Symptom:
   the action result reports `route:"synthetic_events"` instead of
   `route:"accessibility"`.
-- **LibreOffice (VCL) `type_text` / `hotkey` reported success but
-  nothing happened**: VCL/SAL apps route accelerators through
-  `TranslateAccelerator` (reads `GetKeyState`, which PostMessage doesn't
-  update) and the Calc/Writer document grid only takes real keystrokes
-  when a cell is in edit mode, so background `WM_CHAR` / key-combos are
-  silently dropped. Two honesty mechanisms now cover this instead of a
-  blind success:
+- **LibreOffice (VCL) in the background**: text and left clicks work, the
+  rest is refused. Checked with Writer and Calc 26.8.4 on Windows Server 2025
+  and Windows 11 ARM64 (2026-12-25):
+  - **`type_text`** posts `WM_CHAR`, which reaches a Writer document and the
+    selected Calc cell. LibreOffice then applies its own AutoCorrect, such as
+    a capital letter at the start of a sentence, in either delivery mode.
+  - **`hotkey` / `press_key`** return `background_unavailable`: VCL reads
+    accelerators through `GetKeyState`, which a posted key does not update.
+  - **Right clicks and drags** return `background_unavailable`: LibreOffice
+    comes to the front for them; the menu closes, and in Writer the drag
+    selects nothing.
+  - **The tree** comes from MSAA. It has the menu bar, toolbars, sidebar and
+    dialogs, but neither the document's text nor Calc's cells: use the
+    screenshot and pixel clicks for those.
+- **`type_text` or `hotkey` reported something other than success**:
   - **`hotkey` / `press_key`** (keystroke + key-combo): `delivery_mode:"background"`
-    surfaces a `background_unavailable` error for VCL.
+    surfaces a `background_unavailable` error where posted keys are dropped.
   - **`type_text`** does a **UIA read-back** and returns the shared
     `ActionResult`. With an `element_token`, the ValuePattern path returns
     `effect:"confirmed"` with `evidence:[{"kind":"value_readback"}]` only

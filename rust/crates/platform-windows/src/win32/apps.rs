@@ -67,6 +67,11 @@ pub fn list_descendants(root_pid: u32) -> Vec<u32> {
     descendants_from_processes(root_pid, &all)
 }
 
+/// Whether process `pid` was started by `root_pid`, directly or through others.
+pub fn is_descendant(pid: u32, root_pid: u32) -> bool {
+    pid != root_pid && list_descendants(root_pid).contains(&pid)
+}
+
 fn descendants_from_processes(root_pid: u32, all: &[ProcessInfo]) -> Vec<u32> {
     let mut result = vec![root_pid];
     let mut frontier = vec![root_pid];

@@ -25,11 +25,11 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, SetWindowPos, GWL_EXSTYLE, GW_HWNDPREV, GW_OWNER, HWND_NOTOPMOST, HWND_TOP,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, WS_EX_TOPMOST,
+    EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetWindow, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, SetWindowPos, GA_ROOT, GWL_EXSTYLE, GW_HWNDPREV, GW_OWNER,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WS_EX_TOPMOST,
 };
 
 /// Class of the agent cursor's window.
@@ -174,7 +174,7 @@ pub(crate) fn find_window_by_pid_and_handle(pid: u32, hwnd: u64) -> Option<Windo
 /// Outcome of validating a caller-supplied `(pid, window_id)` pair.
 #[derive(Debug, Clone)]
 pub(crate) enum PidWindowLookup {
-    /// The HWND is a visible, titled top-level window owned by `pid`.
+    /// The HWND is a visible window owned by `pid`.
     Found(WindowInfo),
     /// The HWND is listed, but under another pid.
     OtherPid(u32),
@@ -353,21 +353,16 @@ pub(crate) fn foreground_matches_target_or_owned_window(
     })
 }
 
+/// Unlike `list_windows` this takes a top-level window without a title: a menu
+/// has none, and a right click's result names the menu it opened.
 fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
     let native = HWND(hwnd as *mut _);
     let pid = window_owner_pid(hwnd)?;
     if !unsafe { IsWindowVisible(native) }.as_bool() {
         return None;
     }
-    let title_len = unsafe { GetWindowTextLengthW(native) };
-    if title_len == 0 {
-        return None;
-    }
-    let mut buf = vec![0u16; (title_len + 1) as usize];
-    unsafe { GetWindowTextW(native, &mut buf) };
-    let title_len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let title = String::from_utf16_lossy(&buf[..title_len]);
-    if title.trim().is_empty() {
+    let title = window_title(native);
+    if title.trim().is_empty() && unsafe { GetAncestor(native, GA_ROOT) } != native {
         return None;
     }
     let minimized = unsafe { IsIconic(native) }.as_bool();

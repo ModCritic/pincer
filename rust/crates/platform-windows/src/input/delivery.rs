@@ -195,6 +195,28 @@ fn target_is_foreground(hwnd: u64) -> bool {
     }
 }
 
+/// Why a background right click or drag on a LibreOffice window is refused,
+/// or `None` for another window. LibreOffice Writer and Calc 26.8.4 on
+/// GitHub's Windows Server 2025 and Windows 11 ARM64 machines (2026-12-25):
+/// the posted right click brought LibreOffice to the front and its menu closed
+/// again once the foreground was given back; the posted drag brought it to the
+/// front as well, and in Writer it selected nothing.
+pub fn vcl_background_refusal(
+    hwnd: u64,
+    kind: EventKind,
+) -> Option<pincer_core::protocol::ToolResult> {
+    let cause = match kind {
+        EventKind::MouseMove => {
+            "LibreOffice comes to the front for a posted drag, and Writer selects nothing with it"
+        }
+        _ => {
+            "LibreOffice comes to the front to open a context menu, and the menu closes when \
+             another window gets the foreground back"
+        }
+    };
+    is_vcl_target_window(hwnd).then(|| background_unavailable_error_with_cause(hwnd, kind, cause))
+}
+
 /// Detect LibreOffice / OpenOffice (VCL framework) windows.
 ///
 /// VCL on Windows registers window classes with a `SAL` prefix (StarOffice's
