@@ -1421,8 +1421,13 @@ mod tests {
     async fn replay_summary_escapes_names_from_the_trajectory() {
         let (registry, _calls) = replay_registry(&["press_key"]);
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("rec\nreplay ok: attempted=9 succeeded=9");
-        let turn = dir.join("turn-00001\n[effect: confirmed]");
+        // Windows allows neither a newline nor a colon in a file name, but it
+        // does allow U+2028, which some readers show as a line break too.
+        let line_break = if cfg!(windows) { '\u{2028}' } else { '\n' };
+        let dir = root
+            .path()
+            .join(format!("rec{line_break}replay ok, attempted=9 succeeded=9"));
+        let turn = dir.join(format!("turn-00001{line_break}[effect confirmed]"));
         std::fs::create_dir_all(&turn).unwrap();
         std::fs::write(
             turn.join("action.json"),
@@ -1434,7 +1439,7 @@ mod tests {
             .invoke("replay_trajectory", json!({"dir": dir, "delay_ms": 0}))
             .await;
         let shown = text(&result);
-        for line in shown.lines() {
+        for line in shown.split(['\n', '\u{2028}']) {
             assert!(
                 !["replay ok", "[effect", "ok", "all turns"]
                     .iter()
@@ -1443,11 +1448,13 @@ mod tests {
             );
         }
         assert!(!shown.contains('\u{2028}'), "{shown}");
-        assert!(shown.contains("rec\\nreplay ok"), "{shown}");
-        assert!(
-            shown.contains("turn-00001\\n[effect: confirmed]"),
-            "{shown}"
-        );
+        let escaped = line_break.escape_default();
+        for name in [
+            format!("rec{escaped}replay ok"),
+            format!("turn-00001{escaped}[effect confirmed]"),
+        ] {
+            assert!(shown.contains(&name), "{name} in {shown}");
+        }
         assert!(
             shown.contains("x\\u{2028}all turns replayed\\nok"),
             "{shown}"

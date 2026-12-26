@@ -223,8 +223,7 @@ async fn a_desktop_scope_step_takes_no_window_or_delivery_mode_from_the_batch() 
             {"tool": "click", "args": {"x": 1, "y": 2}},
             {"tool": "type_text", "args": {"text": "Ada", "scope": "desktop"}},
             {"tool": "press_key", "args": {"key": "Return", "target": {"kind": "desktop", "display_id": "primary"}}},
-            {"tool": "type_text", "args": {"text": "after"}},
-            {"tool": "press_key", "args": {"key": "Tab", "scope": "desktop", "pid": 9}}
+            {"tool": "type_text", "args": {"text": "after"}}
         ]}))
         .await;
     assert_ne!(result.is_error, Some(true), "{}", text(&result));
@@ -252,7 +251,27 @@ async fn a_desktop_scope_step_takes_no_window_or_delivery_mode_from_the_batch() 
         keys[0]
     );
     assert!(keys[0].get("delivery_mode").is_none(), "{}", keys[0]);
-    assert_eq!(keys[1]["pid"], 9, "a step's own pid wins: {}", keys[1]);
+
+    // A desktop step that names a pid itself keeps that one, on platforms that
+    // can turn desktop pixels into the window's. The others refuse it.
+    let result = harness
+        .run(json!({"pid": 7, "window_id": 3, "steps": [
+            {"tool": "press_key", "args": {"key": "Tab", "scope": "desktop", "pid": 9}}
+        ]}))
+        .await;
+    let keys = harness.calls["press_key"].lock().unwrap().clone();
+    if crate::action_target::desktop_frame_for_window_supported() {
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        assert_eq!(keys[1]["pid"], 9, "a step's own pid wins: {}", keys[1]);
+    } else {
+        assert_eq!(result.is_error, Some(true), "{}", text(&result));
+        assert!(
+            text(&result).contains("desktop scope cannot be combined with pid"),
+            "{}",
+            text(&result)
+        );
+        assert_eq!(keys.len(), 1, "the refused step ran: {keys:?}");
+    }
 
     // With background as the batch default, a desktop click is not turned
     // into the refused desktop-plus-background combination.

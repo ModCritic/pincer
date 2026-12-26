@@ -408,21 +408,25 @@ pub fn initialize_result() -> Value {
 /// Goose uses in its `ComputerController` extension and Open
 /// Interpreter uses for its system message.
 fn agent_instructions() -> String {
-    let (tree_kind, platform_skill_pointer) = if cfg!(target_os = "macos") {
-        (
-            "AX (Accessibility)",
+    agent_instructions_for(std::env::consts::OS)
+}
+
+/// `os` is a value of [`std::env::consts::OS`]. It is a parameter so that the
+/// tests can check the text of every platform on any of them.
+fn agent_instructions_for(os: &str) -> String {
+    let (tree_kind, platform_skill_pointer) = match os {
+        "macos" => (
+            "AX",
             "MACOS.md (no-foreground contract, AXMenuBar navigation, SkyLight click dispatch)",
-        )
-    } else if cfg!(target_os = "windows") {
-        (
-            "UIA (UI Automation)",
+        ),
+        "windows" => (
+            "UIA",
             "WINDOWS.md (UIA tree, UWP/ApplicationFrameHost hosting, Session 0 isolation)",
-        )
-    } else {
-        (
+        ),
+        _ => (
             "AT-SPI",
-            "LINUX.md (X11/Wayland status, AT-SPI bus, BETA-level support)",
-        )
+            "LINUX.md (X11/Wayland status, AT-SPI bus)",
+        ),
     };
 
     // Only point at run_script when this driver offers it.
@@ -540,7 +544,7 @@ mod action_record_wire_tests {
 
 #[cfg(test)]
 mod agent_instruction_tests {
-    use super::{agent_instructions, initialize_result};
+    use super::{agent_instructions, agent_instructions_for, initialize_result};
 
     #[test]
     fn instructions_route_structured_and_visual_verification_to_the_right_owner() {
@@ -571,10 +575,20 @@ mod agent_instruction_tests {
         if crate::script_tool::enabled() {
             assert!(instructions.contains("one `run_script` call"));
         }
-        assert!(
-            instructions.split_whitespace().count() <= 205,
-            "initialize instructions should stay within the documented context budget"
-        );
+    }
+
+    #[test]
+    fn instructions_stay_within_the_word_budget_on_every_platform() {
+        for (os, guide) in [
+            ("linux", "LINUX.md"),
+            ("macos", "MACOS.md"),
+            ("windows", "WINDOWS.md"),
+        ] {
+            let instructions = agent_instructions_for(os);
+            assert!(instructions.contains(guide), "{os}: {instructions}");
+            let words = instructions.split_whitespace().count();
+            assert!(words <= 205, "{os}: {words} words");
+        }
     }
 
     /// Titles, names, page text and clipboard text in results come from apps
@@ -621,7 +635,6 @@ mod agent_instruction_tests {
 
         assert!(!instructions.contains("history_status"));
         assert!(!instructions.contains("history_query"));
-        assert!(instructions.split_whitespace().count() <= 205);
     }
 }
 

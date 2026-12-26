@@ -1411,7 +1411,7 @@ mod tests {
             ),
             (json!({"count": 11}), "exceed max_inline_images 10"),
             (
-                json!({"output": "files", "out_dir": "/nonexistent/pincer-capture-series"}),
+                json!({"output": "files", "out_dir": temp.path().join("missing")}),
                 "does not exist",
             ),
         ] {
