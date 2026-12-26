@@ -1,8 +1,9 @@
 # Checks for the Rust workspace in rust/. The check job needs no display:
 # tests that drive a desktop are #[ignore]d there. The x11 job runs the
 # ignored tests that need an X server, a session bus, AT-SPI or a Secret
-# Service against private ones scripts/ci-x11-tests.sh starts. Every command
-# was run locally before it went in.
+# Service against private ones scripts/ci-x11-tests.sh starts. The windows job
+# runs the tests of the Windows code and of the shared core on Windows. Every
+# command was run before it went in, the Linux ones locally.
 name: CI
 
 on:
@@ -22,8 +23,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   # Every workspace crate that builds on Linux. platform-windows and
-  # platform-macos are type-checked for their targets below; pincer-uia
-  # (Windows only) is not checked yet.
+  # platform-macos are type-checked for their targets below, and the windows
+  # job runs platform-windows' tests; pincer-uia (Windows only) is not checked
+  # yet.
   LINUX_CRATES: >-
     -p pincer -p platform-linux -p pincer-core -p pincer-sdk -p pincer-contract
     -p pincer-bindgen -p pincer-testkit -p pincer-e2e -p cursor-overlay
@@ -194,3 +196,31 @@ jobs:
 
       - name: Ignored X11, D-Bus, AT-SPI and Secret Service tests
         run: scripts/ci-x11-tests.sh
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust -> target
+
+      - name: Fetch crates
+        run: cargo fetch --locked
+
+      - name: Tests
+        run: cargo test --locked --no-fail-fast -p pincer-core -p platform-windows
