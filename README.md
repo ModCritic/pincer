@@ -311,6 +311,9 @@ driver does not render its own authorization modal or banner.
 See [`rust/Skills/pincer/RUNTIME.md`](rust/Skills/pincer/RUNTIME.md)
 for the permission modes, capability manifests, and authorization rules.
 
+[SECURITY.md](SECURITY.md) says what Pincer trusts, what your model's provider
+gets to see, and how to report a security problem privately.
+
 ## Repository layout
 
 | Path                            | Purpose                                                                |
